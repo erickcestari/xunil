@@ -179,17 +179,29 @@ impl FreeList {
     /// nothing at all or big enough to hold a [`Node`] -- a four-byte gap
     /// cannot be recorded as free, and pretending otherwise silently loses it
     /// or, worse, writes a node header over the next block.
+    ///
+    /// A front gap that is too small is *moved*, not refused. Blocks are only
+    /// guaranteed 8-aligned, because that is all `release` demands and all
+    /// `size_align` produces -- so a block starting 8 past a 16-byte boundary
+    /// meets any 16-aligned request with an 8-byte gap, which cannot be
+    /// recorded. Refusing there rejects an allocation the block plainly has
+    /// room for, and with one free block left that is a null pointer against a
+    /// nearly empty heap. Skipping one more alignment step costs `align` bytes
+    /// and makes the gap recordable, because a gap smaller than
+    /// `size_of::<Node>()` implies an `align` at least that large.
     fn carve(block: &Node, size: usize, align: usize) -> Option<(usize, usize)> {
-        let start = align_up(block.start(), align)?;
+        let mut start = align_up(block.start(), align)?;
+        if start != block.start() && start - block.start() < size_of::<Node>() {
+            start = start.checked_add(align)?;
+        }
+
         let end = start.checked_add(size)?;
         if end > block.end() {
             return None;
         }
 
         let front = start - block.start();
-        if front != 0 && front < size_of::<Node>() {
-            return None;
-        }
+        debug_assert!(front == 0 || front >= size_of::<Node>());
         let back = block.end() - end;
         if back != 0 && back < size_of::<Node>() {
             return None;

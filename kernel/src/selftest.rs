@@ -923,6 +923,36 @@ fn test_a_vec_survives_reallocation() -> bool {
         .all(|(index, &value)| value == (index as u64).wrapping_mul(2_654_435_761))
 }
 
+/// An aligned request still succeeds when the free block is oddly aligned.
+///
+/// `size_align` pads to 8, not to 16, so a 24-byte allocation shifts everything
+/// behind it to 8 past a 16-byte boundary -- and a block starting there meets a
+/// 16-aligned request with an 8-byte gap, too small to record as a free node.
+/// Refusing at that point returns null against a heap that is almost entirely
+/// empty, which is what this reproduces: allocate an odd size, then ask for
+/// alignment, and watch the second one fail with megabytes free.
+///
+/// Deterministic because the allocator is first-fit and the arena is one block
+/// by this point in the run: the 24 bytes come off the front, and what is left
+/// starts exactly 8 bytes off.
+fn test_alignment_survives_an_odd_block() -> bool {
+    let odd = Layout::from_size_align(24, 8).unwrap();
+    let aligned = Layout::from_size_align(64, 16).unwrap();
+
+    let shim = unsafe { alloc::alloc::alloc(odd) };
+    if shim.is_null() {
+        return false;
+    }
+    let ptr = unsafe { alloc::alloc::alloc(aligned) };
+
+    let ok = !ptr.is_null() && (ptr as usize).is_multiple_of(16);
+    if !ptr.is_null() {
+        unsafe { alloc::alloc::dealloc(ptr, aligned) };
+    }
+    unsafe { alloc::alloc::dealloc(shim, odd) };
+    ok
+}
+
 /// An over-aligned request comes back over-aligned.
 ///
 /// 4 KiB, which is far past anything the allocator's own bookkeeping needs, so
@@ -1777,6 +1807,10 @@ pub fn run(machine: &Machine, init: Option<&Process>) -> ! {
     record(
         "heap: a vec survives reallocation",
         test_a_vec_survives_reallocation(),
+    );
+    record(
+        "heap: alignment survives an oddly aligned block",
+        test_alignment_survives_an_odd_block(),
     );
     record("heap: alignment is honoured", test_alignment_is_honoured());
     record(

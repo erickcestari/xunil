@@ -1,0 +1,257 @@
+//! The `syscall` instruction's side of the boundary.
+//!
+//! `syscall` is fast because it does almost nothing: it loads `cs` and `rip`
+//! from MSRs, saves the old `rip` in `rcx` and the old `rflags` in `r11`, masks
+//! `rflags`, and that is all. It does not switch stacks, it does not push
+//! anything, and it does not disable interrupts. Everything an interrupt gate
+//! would have done for free is left to the stub.
+//!
+//! # The frame is a [`TrapFrame`], deliberately
+//!
+//! The stub builds by hand exactly what the CPU would have pushed for an
+//! interrupt, and returns through the same `trap_return` every interrupt
+//! returns through. That costs a handful of pushes and an `iretq` instead of a
+//! `sysretq`, and it buys three things.
+//!
+//! A syscall becomes preemptible with no further thought: the timer can fire
+//! in the middle of one, and what it finds is a task with an ordinary frame on
+//! an ordinary kernel stack. There is one return path in the kernel rather than
+//! two, so the `swapgs` reasoning in [`percpu`](super::percpu) applies to both
+//! without a second argument. And `sysretq` has a hazard `iretq` does not --
+//! on Intel it `#GP`s in ring 0, on the *kernel* stack, if `rcx` is not
+//! canonical when it executes, and `rcx` at that point is a value ring 3
+//! chose. Guarding it correctly is more code than the `iretq` costs.
+//!
+//! # The ABI
+//!
+//! Number in `rax`, arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, result
+//! in `rax`. That is the System V C ABI with one substitution: `rcx` is
+//! argument four in a normal call, and `syscall` destroys it, so `r10` takes
+//! its place. `r11` is destroyed too. Linux made the same substitution for the
+//! same reason.
+
+use core::arch::naked_asm;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::sched;
+use crate::time;
+
+use super::gdt;
+use super::percpu;
+use super::trap::{TrapFrame, trap_return};
+
+/// The vector a syscall frame reports, for the fault dump and nothing else.
+///
+/// `0x80` for its history rather than for any effect: it is not an IDT gate
+/// here, and nothing dispatches on it.
+pub const SYSCALL_VECTOR: u64 = 0x80;
+
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_EXIT: u64 = 2;
+pub const SYS_YIELD: u64 = 3;
+pub const SYS_UPTIME: u64 = 4;
+pub const SYS_REPORT: u64 = 5;
+
+/// Returned for a number nothing implements. `-1` as a `u64`, which is what a
+/// C-shaped userspace expects to test for.
+pub const ENOSYS: u64 = u64::MAX;
+
+/// `STAR[47:32]`: `syscall` loads `cs` from this and `ss` from this plus 8.
+const SYSCALL_BASE: u16 = gdt::KERNEL_CODE;
+/// `STAR[63:48]`: `sysret` would load `ss` from this plus 8 and `cs` from this
+/// plus 16. Unused -- the kernel returns through `iretq` -- and programmed
+/// correctly anyway, so that the GDT ordering it depends on stays checked.
+const SYSRET_BASE: u16 = gdt::KERNEL_DATA;
+
+// The adjacency the GDT was laid out for. Phase 1 put the user selectors in
+// this order with a comment predicting this phase; these are that comment made
+// enforceable, and they fire at compile time rather than as a `#GP` on the
+// first transition.
+const _: () = assert!(gdt::KERNEL_DATA == SYSCALL_BASE + 8);
+const _: () = assert!(gdt::USER_DATA == SYSRET_BASE + 8);
+const _: () = assert!(gdt::USER_CODE == SYSRET_BASE + 16);
+
+/// Bits `syscall` clears in `rflags` on the way in.
+///
+/// `IF` is the one the roadmap singles out and the reason this register cannot
+/// be left at zero. `syscall` does not disable interrupts by itself, so without
+/// it an interrupt can be delivered after the privilege change and before the
+/// stack switch -- in ring 0, on ring 3's stack, at an address ring 3 chose.
+///
+/// `DF` for the reason `isr_common` runs `cld`: System V requires it clear on
+/// entry to a function, and every compiler-generated `rep movsb` in the kernel
+/// would otherwise run backwards.
+///
+/// `NT` because a set `NT` makes the closing `iretq` attempt a task switch.
+/// `TF` so ring 3 cannot single-step the kernel, which is also what closes the
+/// `#DB`-in-the-swapgs-window hole without needing an IST for it. `AC` because
+/// alignment checking left on would fault the kernel on accesses ring 3 has no
+/// business influencing. `RF` because leaving it set suppresses the next
+/// instruction breakpoint, which is state ring 3 should not carry across.
+///
+/// The arithmetic flags are cleared for determinism: nothing in the kernel
+/// reads them on entry, and clearing costs nothing.
+const FMASK: u64 = {
+    const CARRY: u64 = 1;
+    const PARITY: u64 = 1 << 2;
+    const ADJUST: u64 = 1 << 4;
+    const ZERO: u64 = 1 << 6;
+    const SIGN: u64 = 1 << 7;
+    const TRAP: u64 = 1 << 8;
+    const INTERRUPT: u64 = 1 << 9;
+    const DIRECTION: u64 = 1 << 10;
+    const OVERFLOW: u64 = 1 << 11;
+    const IOPL: u64 = 0b11 << 12;
+    const NESTED_TASK: u64 = 1 << 14;
+    const RESUME: u64 = 1 << 16;
+    const ALIGNMENT_CHECK: u64 = 1 << 18;
+    const IDENTIFICATION: u64 = 1 << 21;
+
+    CARRY
+        | PARITY
+        | ADJUST
+        | ZERO
+        | SIGN
+        | TRAP
+        | INTERRUPT
+        | DIRECTION
+        | OVERFLOW
+        | IOPL
+        | NESTED_TASK
+        | RESUME
+        | ALIGNMENT_CHECK
+        | IDENTIFICATION
+};
+
+// Which is Linux's value, arrived at independently. Worth asserting rather than
+// noting: if the composition above ever drifts, this says so at compile time.
+const _: () = assert!(FMASK == 0x0025_7fd5);
+
+/// Turn `syscall` on. Returns whether the CPU has it.
+///
+/// # Safety
+/// Needs the GDT and the per-CPU block already installed: the first `syscall`
+/// after this loads `cs` from the GDT and `rsp` through `gs:`.
+pub unsafe fn init() -> bool {
+    if !super::cpu::has_syscall() {
+        return false;
+    }
+
+    unsafe {
+        super::cpu::wrmsr(
+            super::cpu::IA32_STAR,
+            ((SYSRET_BASE as u64) << 48) | ((SYSCALL_BASE as u64) << 32),
+        );
+        super::cpu::wrmsr(super::cpu::IA32_LSTAR, entry as *const () as u64);
+        super::cpu::wrmsr(super::cpu::IA32_FMASK, FMASK);
+
+        // Last, so that nothing can execute a `syscall` into a half-programmed
+        // set of MSRs -- an `LSTAR` of zero would be a jump to a null pointer
+        // in ring 0.
+        let efer = super::cpu::rdmsr(super::cpu::IA32_EFER);
+        super::cpu::wrmsr(super::cpu::IA32_EFER, efer | super::cpu::EFER_SCE);
+    }
+    true
+}
+
+/// Where `syscall` lands.
+#[unsafe(naked)]
+unsafe extern "C" fn entry() {
+    naked_asm!(
+        // No register is free here: every one of them still holds ring 3's
+        // value. `swapgs` is the only way to reach anything without one.
+        "swapgs",
+        "mov gs:[{user_rsp}], rsp",
+        "mov rsp, gs:[{kernel_rsp}]",
+
+        // From here it is an ordinary kernel stack, and what goes on it is
+        // byte-for-byte what the CPU pushes for an interrupt -- so the same
+        // `trap_return` can undo it.
+        "push {user_ss}",
+        "push qword ptr gs:[{user_rsp}]",
+        "push r11", // `syscall` put rflags here.
+        "push {user_cs}",
+        "push rcx", // ...and the return address here.
+        "push 0",   // No error code, but `trap_return` does `add rsp, 16`.
+        "push {vector}",
+
+        "push rax",
+        "push rbx",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push rbp",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+
+        // `FMASK` cleared `DF` already; this is here so the two entry paths
+        // read the same and neither depends on the other's reasoning.
+        "cld",
+        "mov rdi, rsp",
+        "call {dispatch}",
+        "jmp {trap_return}",
+
+        user_rsp = const percpu::USER_RSP,
+        kernel_rsp = const percpu::KERNEL_RSP,
+        // RPL 3 in the selector, not just DPL 3 in the descriptor. `iretq`
+        // checks the requested privilege level of the `cs` it is handed and
+        // `#GP`s if it is lower than the descriptor's, so a bare `0x20` here is
+        // a general protection fault on the way *out* of the first syscall.
+        user_cs = const (gdt::USER_CODE | 3) as u64,
+        user_ss = const (gdt::USER_DATA | 3) as u64,
+        vector = const SYSCALL_VECTOR,
+        dispatch = sym dispatch,
+        trap_return = sym trap_return,
+    )
+}
+
+/// Syscalls served, and how many of them arrived with interrupts still on.
+///
+/// The second counter is what `IA32_FMASK` is for, checked rather than trusted.
+/// A missing `IF` in that register is silent: everything works, until an
+/// interrupt lands in the four instructions between the privilege change and
+/// the stack switch, and is delivered in ring 0 on ring 3's stack. That needs
+/// an interrupt inside a handful of instructions to reproduce, which means it
+/// does not happen in testing -- it happens in the field. One `pushfq` per
+/// syscall is a cheap price for it being impossible instead.
+pub static SYSCALLS: AtomicU64 = AtomicU64::new(0);
+pub static SYSCALLS_WITH_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+
+/// Called by the stub with the frame it just built. Writes the result to `rax`.
+extern "C" fn dispatch(frame: &mut TrapFrame) {
+    SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    // Read before anything below can change it -- `sched::yield_now` will.
+    if super::cpu::interrupts_enabled() {
+        SYSCALLS_WITH_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    frame.rax = match frame.rax {
+        SYS_EXIT => sched::exit(),
+        SYS_YIELD => {
+            sched::yield_now();
+            0
+        }
+        SYS_UPTIME => time::uptime().as_micros() as u64,
+        SYS_REPORT => {
+            report(frame.rdi, frame.rsi);
+            0
+        }
+        _ => ENOSYS,
+    };
+}
+
+/// A number ring 3 wanted the kernel to see.
+///
+/// Not a general facility and not meant to become one: it exists because the
+/// self-tests run in ring 0 and cannot observe ring 3 by being there. What they
+/// can do is watch. Phase 9 replaces it with the syscalls a shell needs.
+fn report(kind: u64, value: u64) {
+    crate::report::from_user(kind, value);
+}
