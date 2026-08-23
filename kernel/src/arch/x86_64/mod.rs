@@ -31,8 +31,11 @@ pub unsafe fn init(boot_info: &BootInfo) {
     unsafe {
         // Register the stacks a backtrace is allowed to walk before installing
         // the handler that walks them.
+        // Not a table entry: this is the stack the kernel is standing on, and
+        // phase 6 makes that a thing that changes. It is task 0's stack before
+        // task 0 exists.
         let (stack_low, stack_high) = boot_info.kernel_stack_range();
-        backtrace::register_stack(stack_low, stack_high);
+        backtrace::set_current_stack(stack_low, stack_high);
         let (df_low, df_high) = gdt::double_fault_stack_range();
         backtrace::register_stack(df_low, df_high);
         let (nmi_low, nmi_high) = gdt::nmi_stack_range();

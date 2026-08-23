@@ -9,6 +9,8 @@
 //! wrong, quite possibly a smashed stack, and a backtrace that faults while
 //! reporting a fault produces a double fault and no output at all.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::layout;
 use crate::println;
 use crate::sync::Global;
@@ -18,7 +20,7 @@ use crate::sync::Global;
 const MAX_FRAMES: usize = 16;
 
 /// The kernel stack plus the two IST stacks.
-const MAX_STACKS: usize = 4;
+const MAX_STACKS: usize = 3;
 
 #[derive(Clone, Copy)]
 struct Range {
@@ -36,6 +38,36 @@ impl Range {
 
 static STACKS: Global<[Range; MAX_STACKS]> = Global::new([Range::EMPTY; MAX_STACKS]);
 
+/// The stack the scheduler last switched onto.
+///
+/// A pair of atomics rather than a fourth entry in the table above, for two
+/// reasons. The table is fixed and `register_stack` silently does nothing when
+/// it is full, so registering every task stack means that past the fourth task
+/// a fault prints `[ 0]` and stops -- in the phase whose bugs are stack bugs.
+/// And `register_stack` says "only during single-threaded initialisation",
+/// which a caller running on every context switch would make into a lie.
+///
+/// A backtrace only ever walks the stack it is standing on, so one moving range
+/// is all that is ever needed. Read from the fault path, which must not take a
+/// lock the faulting code might hold.
+static CURRENT_LOW: AtomicU64 = AtomicU64::new(0);
+static CURRENT_HIGH: AtomicU64 = AtomicU64::new(0);
+
+/// Point the walker at the stack now in use.
+///
+/// Called by the scheduler on every switch, and once at boot for the stack the
+/// bootloader supplied.
+pub fn set_current_stack(low: u64, high: u64) {
+    CURRENT_LOW.store(low, Ordering::Relaxed);
+    CURRENT_HIGH.store(high, Ordering::Relaxed);
+}
+
+fn in_current_stack(address: u64) -> bool {
+    let low = CURRENT_LOW.load(Ordering::Relaxed);
+    let high = CURRENT_HIGH.load(Ordering::Relaxed);
+    low != high && address >= low && address < high
+}
+
 /// Register a region that frame pointers are allowed to point into.
 ///
 /// # Safety
@@ -50,6 +82,9 @@ pub unsafe fn register_stack(low: u64, high: u64) {
 }
 
 fn in_a_stack(address: u64) -> bool {
+    if in_current_stack(address) {
+        return true;
+    }
     let stacks = unsafe { &*STACKS.get() };
     stacks.iter().any(|range| range.contains(address))
 }
