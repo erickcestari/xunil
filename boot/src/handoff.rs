@@ -60,7 +60,10 @@ fn classify(ty: MemoryType, start: u64, fb: FramebufferRange) -> MemoryKind {
         MemoryType::UNUSABLE => MemoryKind::BadMemory,
         MT_KERNEL_IMAGE | MT_KERNEL_STACK => MemoryKind::KernelAndStack,
         MT_PAGE_TABLES => MemoryKind::PageTables,
-        MT_BOOT_INFO => MemoryKind::Bootloader,
+        // Deliberately not `Bootloader`: the kernel reclaims that once it is off
+        // the bootloader's page tables, and the `BootInfo` it is still reading
+        // lives in here.
+        MT_BOOT_INFO => MemoryKind::BootInfo,
         _ => MemoryKind::Reserved,
     }
 }

@@ -201,6 +201,7 @@ fn boot(image: Handle, system_table: *mut SystemTable) -> Result<(), BootError> 
             kernel_stack_size: KERNEL_STACK_SIZE,
             rsdp_addr: rsdp,
             uefi_system_table: system_table as u64,
+            max_phys,
         });
     }
 

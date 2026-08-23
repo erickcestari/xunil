@@ -20,7 +20,10 @@ pub const BOOT_MAGIC: u64 = 0x584e_5549_4c42_4f4f;
 ///
 /// 2: added `kernel_stack_size`, so the kernel can bound its own stack when
 ///    walking frame pointers for a backtrace.
-pub const BOOT_VERSION: u32 = 2;
+/// 3: split the handoff buffers out of `Bootloader` into their own kind, so the
+///    kernel can reclaim the bootloader without freeing the `BootInfo` it is
+///    still reading; added `max_phys`, the span the bootloader actually mapped.
+pub const BOOT_VERSION: u32 = 3;
 
 /// Base of the direct map: every physical address `p` is readable at
 /// `p + PHYSICAL_MEMORY_OFFSET` once we are on our own page tables.
@@ -62,6 +65,14 @@ pub struct BootInfo {
     pub rsdp_addr: u64,
     /// Physical address of the UEFI system table, kept for RuntimeServices.
     pub uefi_system_table: u64,
+    /// One past the highest physical address the bootloader mapped, and so the
+    /// span the kernel's own direct map has to reproduce.
+    ///
+    /// Carried rather than re-derived: the rule for what counts -- real memory
+    /// of any flavour plus the framebuffer, floored at 4 GiB, with reserved and
+    /// MMIO ranges excluded so OVMF's 1 TiB window does not cost 8 MiB of page
+    /// tables -- is a policy, and it already lives in the bootloader.
+    pub max_phys: u64,
 }
 
 impl BootInfo {
@@ -212,6 +223,10 @@ pub enum MemoryKind {
     Reserved = 8,
     /// Firmware reported this as faulty.
     BadMemory = 9,
+    /// The `BootInfo` struct and the region array it points at. Distinct from
+    /// `Bootloader` precisely so reclaiming that does not free these, which the
+    /// kernel is still reading long afterwards.
+    BootInfo = 10,
 }
 
 impl MemoryKind {
@@ -227,6 +242,7 @@ impl MemoryKind {
             Self::UefiRuntime => "uefi runtime",
             Self::Reserved => "reserved",
             Self::BadMemory => "bad memory",
+            Self::BootInfo => "boot info",
         }
     }
 }

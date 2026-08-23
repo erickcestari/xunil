@@ -81,7 +81,10 @@ fn report_cpu() {
 fn report_handoff(boot_info: &BootInfo) {
     println!();
     println!("handoff");
-    println!("  direct map    {:#018x}", boot_info.physical_memory_offset);
+    println!(
+        "  direct map    {:#018x} covering {:#x}",
+        boot_info.physical_memory_offset, boot_info.max_phys,
+    );
     println!(
         "  kernel        {:#018x} -> phys {:#018x} ({} KiB)",
         boot_info.kernel_virt_base,
@@ -198,9 +201,10 @@ fn report_frames() {
     }
 }
 
-const ALL_KINDS: [MemoryKind; 10] = [
+const ALL_KINDS: [MemoryKind; 11] = [
     MemoryKind::Usable,
     MemoryKind::Bootloader,
+    MemoryKind::BootInfo,
     MemoryKind::KernelAndStack,
     MemoryKind::PageTables,
     MemoryKind::Framebuffer,
