@@ -60,7 +60,7 @@ extern "sysv64" fn kmain(boot_info: &'static BootInfo) -> ! {
     report::boot(boot_info, serial_present, !cfg!(feature = "selftest"));
 
     #[cfg(feature = "selftest")]
-    selftest::run();
+    selftest::run(boot_info);
 
     #[cfg(not(feature = "selftest"))]
     {

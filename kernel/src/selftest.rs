@@ -9,8 +9,12 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use xnuil_boot_info::BootInfo;
+
 use crate::arch::x86_64::{gdt, qemu, trap};
 use crate::console::{self, framebuffer::Color};
+use crate::memory::addr::PhysAddr;
+use crate::memory::{self, Frame};
 use crate::println;
 
 static PASSED: AtomicU32 = AtomicU32::new(0);
@@ -230,9 +234,144 @@ fn overflow(depth: u64) -> u64 {
     core::hint::black_box(overflow(depth + 1))
 }
 
-pub fn run() -> ! {
+fn test_alloc_flips_is_free() -> bool {
+    let Some(frame) = memory::alloc() else {
+        return false;
+    };
+    let taken = !memory::is_free(frame);
+    memory::free(frame);
+    taken && memory::is_free(frame)
+}
+
+fn test_round_trip_leaks_nothing() -> bool {
+    let before = memory::stats();
+    let Some(frame) = memory::alloc() else {
+        return false;
+    };
+    let during = memory::stats();
+    memory::free(frame);
+    let after = memory::stats();
+
+    during.free == before.free - 1 && after.free == before.free && after.total == before.total
+}
+
+/// The zeroing contract. Dirtying the frame first means a second allocation
+/// that happens to return the same frame still has to come back clean, so this
+/// catches an allocator that only zeroes on first use.
+fn test_frames_are_zeroed() -> bool {
+    let Some(first) = memory::alloc() else {
+        return false;
+    };
+    unsafe { core::ptr::write_bytes(first.start().as_mut_ptr::<u8>(), 0xa5, Frame::SIZE as usize) };
+    memory::free(first);
+
+    let Some(second) = memory::alloc() else {
+        return false;
+    };
+    let bytes = unsafe {
+        core::slice::from_raw_parts(second.start().as_mut_ptr::<u8>(), Frame::SIZE as usize)
+    };
+    let clean = bytes.iter().all(|&byte| byte == 0);
+    memory::free(second);
+    clean
+}
+
+/// A frame handed out must be writable and read back through the direct map,
+/// which is really a test of `PhysAddr::as_mut_ptr` translating correctly.
+fn test_frames_are_writable() -> bool {
+    let Some(frame) = memory::alloc() else {
+        return false;
+    };
+    let pattern: u64 = 0x5157_9bd3_0f1e_2c4a;
+    let ptr = unsafe { frame.start().as_mut_ptr::<u64>() };
+    let ok = unsafe {
+        core::ptr::write_volatile(ptr, pattern);
+        core::ptr::write_volatile(ptr.add(511), !pattern);
+        core::ptr::read_volatile(ptr) == pattern
+            && core::ptr::read_volatile(ptr.add(511)) == !pattern
+    };
+    memory::free(frame);
+    ok
+}
+
+/// Hand out a batch and confirm none of them repeats.
+///
+/// Checking that each frame was free before and is used after catches a
+/// duplicate in O(n): a frame returned twice fails the "was free" test the
+/// second time. Comparing every pair would be O(n^2) for the same answer.
+const BATCH: usize = 1024;
+
+fn test_allocations_are_distinct() -> bool {
+    let before = memory::stats();
+    let mut frames = [Frame::from_index(0); BATCH];
+    let mut taken = 0;
+    let mut distinct = true;
+
+    for slot in frames.iter_mut() {
+        let Some(frame) = memory::alloc() else {
+            distinct = false;
+            break;
+        };
+        // Already used means the allocator handed out a frame it had not
+        // recorded as free, which is the duplicate case.
+        if memory::is_free(frame) {
+            distinct = false;
+        }
+        *slot = frame;
+        taken += 1;
+    }
+
+    for frame in &frames[..taken] {
+        memory::free(*frame);
+    }
+
+    distinct && taken == BATCH && memory::stats().free == before.free
+}
+
+/// The reservations in the bootstrap actually happened.
+///
+/// This asks the bitmap directly rather than allocating and hoping to collide
+/// with a reserved range. The first version did the latter and was useless:
+/// allocation starts at 1 MiB and the bitmap lives at 24 MiB, so a batch of a
+/// thousand frames never came close, and deleting the bitmap's own reservation
+/// left every test still passing.
+fn test_reservations_hold(boot_info: &BootInfo) -> bool {
+    let (bitmap, bitmap_bytes) = memory::bitmap_location();
+    let mut ok = true;
+
+    let mut check_reserved = |name: &str, start: u64, end: u64| {
+        let first = Frame::containing(PhysAddr::new(start)).index();
+        let last = Frame::containing(PhysAddr::new(end + Frame::SIZE - 1)).index();
+        for index in first..last {
+            if memory::is_free(Frame::from_index(index)) {
+                println!(
+                    "       {name}: {:?} is free but must not be",
+                    Frame::from_index(index)
+                );
+                ok = false;
+                return;
+            }
+        }
+    };
+
+    check_reserved("low memory", 0, 1024 * 1024);
+    check_reserved(
+        "the bitmap itself",
+        bitmap.start().as_u64(),
+        bitmap.start().as_u64() + bitmap_bytes,
+    );
+    check_reserved(
+        "the kernel image",
+        boot_info.kernel_phys_base,
+        boot_info.kernel_phys_base + boot_info.kernel_size,
+    );
+
+    ok
+}
+
+pub fn run(boot_info: &BootInfo) -> ! {
     println!();
-    println!("phase 1 self-tests");
+    println!("kernel self-tests");
 
     record("#BP: int3 is taken and returns", test_breakpoint_returns());
     record(
@@ -241,6 +380,31 @@ pub fn run() -> ! {
     );
     record("#PF: cr2 and error code decode", test_page_fault());
     record("#GP: non-canonical write", test_general_protection());
+
+    record(
+        "frames: alloc and free flip is_free",
+        test_alloc_flips_is_free(),
+    );
+    record(
+        "frames: a round trip leaks nothing",
+        test_round_trip_leaks_nothing(),
+    );
+    record(
+        "frames: allocations come back zeroed",
+        test_frames_are_zeroed(),
+    );
+    record(
+        "frames: allocations are writable",
+        test_frames_are_writable(),
+    );
+    record(
+        "frames: 1024 allocations are distinct",
+        test_allocations_are_distinct(),
+    );
+    record(
+        "frames: nothing reserved is handed out",
+        test_reservations_hold(boot_info),
+    );
 
     // Terminal by nature: there is no returning from a stack overflow, so this
     // runs last and the #DF handler reports it.
