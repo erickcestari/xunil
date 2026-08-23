@@ -1,6 +1,7 @@
 pub mod cpu;
 pub mod gdt;
 pub mod idt;
+pub mod pic;
 pub mod port;
 // Only the test build reports through the debug-exit device; a normal boot has
 // nothing to say to it.

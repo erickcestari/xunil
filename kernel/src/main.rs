@@ -108,6 +108,11 @@ fn run(machine: Machine) -> ! {
     // rather than started blank.
     let back_buffer = console::enable_back_buffer();
 
+    // Before anything can set `IF`. The firmware leaves both 8259s configured
+    // at the legacy vectors, where the master's lines sit on top of the
+    // exception range -- see the module docs.
+    unsafe { arch::x86_64::pic::remap_and_mask() };
+
     // The test build wants this context too -- a failing fault test is much
     // easier to read next to cr3 and the memory totals -- just without the
     // forty-line region dump.

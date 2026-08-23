@@ -165,6 +165,13 @@ fn report_tables() {
         cpu::read_rflags(),
     );
 
+    let (master, slave) = crate::arch::x86_64::pic::masks();
+    println!(
+        "  8259 remapped to {:#04x}/{:#04x}, masks {master:#04x}/{slave:#04x}",
+        crate::arch::x86_64::pic::MASTER_BASE,
+        crate::arch::x86_64::pic::SLAVE_BASE,
+    );
+
     let before = trap::BREAKPOINTS.load(Ordering::Relaxed);
     unsafe { core::arch::asm!("int3", options(nomem, nostack)) };
     let after = trap::BREAKPOINTS.load(Ordering::Relaxed);
