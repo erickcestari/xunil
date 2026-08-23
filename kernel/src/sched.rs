@@ -35,6 +35,15 @@ use crate::sync::IrqSpinLock;
 use crate::task::{SpawnError, State, Task, TaskId, switch};
 
 struct Scheduler {
+    /// Boxed, and clippy is wrong about it here.
+    ///
+    /// `Vec<Task>` moves its elements when it grows, and `switch_to` is handed
+    /// a `*mut u64` pointing into the `rsp` field of the task being left. A
+    /// `spawn` reallocating mid-switch would leave that pointer aimed at freed
+    /// memory or at a different task's field -- and nothing faults, because it
+    /// is still heap, so it surfaces as an unrelated crash much later. The
+    /// indirection is what pins the `Task` while a pointer into it is live.
+    #[allow(clippy::vec_box)]
     tasks: Vec<Box<Task>>,
     /// Index into `tasks` of the one that is running.
     current: usize,
@@ -50,8 +59,11 @@ static SCHEDULER: IrqSpinLock<Option<Scheduler>> = IrqSpinLock::new(None);
 /// path, where taking the lock to find out would be its own problem.
 static READY: AtomicBool = AtomicBool::new(false);
 
-/// The running task's id, for the fault reporter -- which must not take the
-/// scheduler lock, because the code it is reporting on might hold it.
+/// The running task's id.
+///
+/// An atomic rather than a lookup because two callers must not take the
+/// scheduler lock: the fault reporter, whose subject might be holding it, and
+/// anything already inside another critical section.
 static CURRENT_ID: AtomicU64 = AtomicU64::new(0);
 
 pub fn current_id() -> TaskId {
@@ -87,6 +99,16 @@ pub fn spawn(name: &str, entry: extern "C" fn(u64), argument: u64) -> Result<Tas
         .tasks
         .push(task);
     Ok(id)
+}
+
+/// Run `f` over each task's name and state, for the boot report.
+pub fn for_each(mut f: impl FnMut(TaskId, &str, State)) {
+    let guard = SCHEDULER.lock();
+    if let Some(scheduler) = guard.as_ref() {
+        for task in &scheduler.tasks {
+            f(task.id, &task.name, task.state);
+        }
+    }
 }
 
 /// `(tasks, still runnable, switches so far)`.
@@ -217,7 +239,17 @@ pub extern "C" fn idle(_: u64) {
     let mut last = crate::time::ticks();
     loop {
         let now = crate::time::ticks();
-        if now != last {
+        // Two conditions, and both were learned rather than reasoned. The tick
+        // must have moved, or a timer that never worked leaves nothing to wake
+        // us. And interrupts must be *on*: `hlt` with `IF` clear is not a wait,
+        // it is a stop, and there is no way out of it.
+        //
+        // The second one was found by injecting the bug it guards against --
+        // building new tasks with `IF` clear in their initial frame, to check
+        // that the case which tests for that could fail. It could; but idle
+        // reached a `hlt` it could not return from first, and the suite died at
+        // the harness timeout instead of naming anything.
+        if now != last && cpu::interrupts_enabled() {
             last = now;
             cpu::halt();
         }

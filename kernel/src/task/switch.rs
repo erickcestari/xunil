@@ -113,7 +113,7 @@ pub unsafe fn prepare(top: u64, entry: extern "C" fn(u64), argument: u64) -> u64
         r12: 0,
         rbx: 0,
         rbp: 0,
-        resume: trap_return as usize as u64,
+        resume: trap_return as *const () as u64,
         frame: TrapFrame {
             r15: 0,
             r14: 0,
@@ -126,7 +126,7 @@ pub unsafe fn prepare(top: u64, entry: extern "C" fn(u64), argument: u64) -> u64
             // Zero so a backtrace stops at the root of the task rather than
             // wandering into whatever the stack was before it was a stack.
             rbp: 0,
-            rdi: entry as usize as u64,
+            rdi: entry as *const () as u64,
             rsi: argument,
             rdx: 0,
             rcx: 0,
@@ -136,7 +136,7 @@ pub unsafe fn prepare(top: u64, entry: extern "C" fn(u64), argument: u64) -> u64
             // `add rsp, 16` before the `iretq`.
             vector: 0,
             error_code: 0,
-            rip: start as usize as u64,
+            rip: start as *const () as u64,
             cs: gdt::KERNEL_CODE as u64,
             rflags: RFLAGS_INITIAL,
             // `iretq` pops `rsp` even without a privilege change, so the task

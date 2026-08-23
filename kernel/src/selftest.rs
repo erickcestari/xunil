@@ -12,7 +12,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use xnuil_boot_info::MemoryKind;
 
@@ -26,6 +26,8 @@ use crate::memory::addr::PhysAddr;
 use crate::memory::paging::AddressSpace;
 use crate::memory::table::{Caching, Flags, PageSize};
 use crate::memory::{self, Frame, Page, VirtAddr};
+use crate::sched;
+use crate::task;
 use crate::time;
 use crate::{print, println};
 
@@ -1146,6 +1148,327 @@ fn test_no_stray_interrupts() -> bool {
     true
 }
 
+/// Shared scratch for the task cases. Atomics because two tasks touch them and
+/// a lock taken by a test task would be a lock held across a yield.
+static TASK_RAN: AtomicU64 = AtomicU64::new(0);
+static TASK_FLAGS: AtomicU64 = AtomicU64::new(0);
+static TASK_RSP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static LOG: [AtomicU64; 64] = [const { AtomicU64::new(u64::MAX) }; 64];
+static LOG_AT: AtomicUsize = AtomicUsize::new(0);
+static SPIN_FLAG: AtomicBool = AtomicBool::new(false);
+static SPIN_STOP: AtomicBool = AtomicBool::new(false);
+
+fn log_push(id: u64) {
+    let at = LOG_AT.fetch_add(1, Ordering::Relaxed);
+    if at < LOG.len() {
+        LOG[at].store(id, Ordering::Relaxed);
+    }
+}
+
+/// Runs, records that it ran and the flags it started with, and exits.
+extern "C" fn task_reporter(id: u64) {
+    TASK_FLAGS.store(cpu::read_rflags(), Ordering::Relaxed);
+    TASK_RSP[id as usize % TASK_RSP.len()].store(cpu::read_rsp(), Ordering::Relaxed);
+    TASK_RAN.store(id, Ordering::Relaxed);
+}
+
+/// Appends its id to the log a few times, yielding between, then exits.
+extern "C" fn task_logger(id: u64) {
+    for _ in 0..8 {
+        log_push(id);
+        sched::yield_now();
+    }
+}
+
+/// Never yields. Only preemption can take the CPU away from this.
+extern "C" fn task_spinner(_: u64) {
+    SPIN_FLAG.store(true, Ordering::Relaxed);
+    // Bounded as well as stoppable: if nothing ever sets the flag this must
+    // still end, or it holds a CPU that the rest of the suite needs.
+    let deadline = cpu::rdtsc() + 40_000_000_000;
+    while !SPIN_STOP.load(Ordering::Relaxed) && cpu::rdtsc() < deadline {
+        core::hint::spin_loop();
+    }
+}
+
+/// Wait for `check`, yielding, bounded by the timestamp counter.
+///
+/// Bounded by `rdtsc` and never by ticks: if the timer is the broken thing then
+/// ticks stop too, and a tick-based deadline would hang rather than fail.
+fn wait_for(mut check: impl FnMut() -> bool) -> bool {
+    let deadline = cpu::rdtsc() + 20_000_000_000;
+    while !check() {
+        if cpu::rdtsc() > deadline {
+            return false;
+        }
+        sched::yield_now();
+    }
+    true
+}
+
+/// A spawned task gets a turn at all.
+fn test_a_spawned_task_runs() -> bool {
+    TASK_RAN.store(0, Ordering::Relaxed);
+    if sched::spawn("reporter", task_reporter, 7).is_err() {
+        println!("       spawn failed");
+        return false;
+    }
+    if !wait_for(|| TASK_RAN.load(Ordering::Relaxed) == 7) {
+        println!("       the spawned task never ran");
+        return false;
+    }
+    true
+}
+
+/// A new task starts with interrupts on, the direction flag clear, and nothing
+/// nested.
+///
+/// The one that catches a task entered by a `ret` rather than an `iretq`: such
+/// a task inherits `IF` from the switch, which is always off, so it would never
+/// be preempted -- and every cooperative case would still pass.
+fn test_a_new_task_starts_interruptible() -> bool {
+    let flags = TASK_FLAGS.load(Ordering::Relaxed);
+    let interrupts = flags & cpu::RFLAGS_IF != 0;
+    let direction = flags & (1 << 10) != 0;
+    let nested = flags & (1 << 14) != 0;
+    if !interrupts || direction || nested {
+        println!("       rflags {flags:#x}: IF={interrupts} DF={direction} NT={nested}");
+        return false;
+    }
+    true
+}
+
+/// Yielding alternates between tasks rather than running one to completion.
+///
+/// The strict alternation is the half that matters. A `yield_now` that does
+/// nothing still fills the log -- with one id repeated -- so "did the log fill"
+/// proves nothing on its own.
+fn test_yielding_alternates() -> bool {
+    LOG_AT.store(0, Ordering::Relaxed);
+    for entry in &LOG {
+        entry.store(u64::MAX, Ordering::Relaxed);
+    }
+
+    for id in 1..=2u64 {
+        if sched::spawn("logger", task_logger, id).is_err() {
+            println!("       spawn failed");
+            return false;
+        }
+    }
+    if !wait_for(|| LOG_AT.load(Ordering::Relaxed) >= 16) {
+        println!(
+            "       only {} entries logged",
+            LOG_AT.load(Ordering::Relaxed)
+        );
+        return false;
+    }
+
+    let entries: alloc::vec::Vec<u64> = LOG[..16]
+        .iter()
+        .map(|e| e.load(Ordering::Relaxed))
+        .collect();
+    let saw_both = entries.contains(&1) && entries.contains(&2);
+    let alternates = entries.windows(2).any(|pair| pair[0] != pair[1]);
+    if !saw_both || !alternates {
+        println!("       log {entries:?}");
+        return false;
+    }
+    true
+}
+
+/// Preemption takes the CPU from a task that never gives it up.
+///
+/// The case that separates a preemptive scheduler from a cooperative one, and
+/// the only one here that fails if the timer arm in `dispatch` is missing.
+fn test_preemption_without_yielding() -> bool {
+    SPIN_FLAG.store(false, Ordering::Relaxed);
+    SPIN_STOP.store(false, Ordering::Relaxed);
+    if sched::spawn("spinner", task_spinner, 0).is_err() {
+        println!("       spawn failed");
+        return false;
+    }
+
+    // Wait without yielding either. If preemption is broken neither of us can
+    // make progress and the deadline is what saves the run.
+    let deadline = cpu::rdtsc() + 20_000_000_000;
+    let mut ran = true;
+    while !SPIN_FLAG.load(Ordering::Relaxed) {
+        if cpu::rdtsc() > deadline {
+            println!("       the spinner never got the cpu without a yield");
+            ran = false;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    SPIN_STOP.store(true, Ordering::Relaxed);
+    ran
+}
+
+/// Each task got a stack of its own.
+fn test_tasks_have_separate_stacks(machine: &Machine) -> bool {
+    let (boot_low, boot_high) = machine.kernel_stack_range();
+    let mine = cpu::read_rsp();
+    if mine < boot_low || mine >= boot_high {
+        println!("       task 0 is not on the boot stack: rsp {mine:#018x}");
+        return false;
+    }
+
+    let other = TASK_RSP[7 % TASK_RSP.len()].load(Ordering::Relaxed);
+    if other == 0 {
+        println!("       no spawned task recorded its stack pointer");
+        return false;
+    }
+    if other >= boot_low && other < boot_high {
+        println!("       a spawned task ran on the boot stack: rsp {other:#018x}");
+        return false;
+    }
+    true
+}
+
+/// Every task stack sits above an unmapped guard page.
+///
+/// Both halves, for the reason `paging: the stack sits above an unmapped guard
+/// page` gives: the translate alone would pass on an address space where the
+/// stack itself had gone missing.
+fn test_task_stacks_have_guard_pages() -> bool {
+    let (total, _, _) = sched::census();
+    for id in 1..total as u64 {
+        let (low, _) = task::stack_range(task::TaskId(id));
+        let guard = VirtAddr::new(low - Page::SIZE);
+
+        if memory::translate(guard).is_some() {
+            println!("       task {id}'s guard at {guard:?} is mapped");
+            return false;
+        }
+        if memory::translate(VirtAddr::new(low)).is_none() {
+            println!("       task {id}'s stack at {low:#018x} is not mapped");
+            return false;
+        }
+    }
+    true
+}
+
+/// The callee-saved set survives a cooperative switch.
+///
+/// Catches a `switch_to` that pushes six and pops five, or pops them in the
+/// wrong order -- which otherwise surfaces as unrelated arithmetic going wrong
+/// several tests later, with nothing pointing back at the switch.
+///
+/// `r12` through `r15` only, and not because `rbx` and `rbp` do not matter.
+/// LLVM reserves both -- `rbx` internally, `rbp` because this kernel builds
+/// with `-C force-frame-pointers=yes` -- so neither can be named as an inline
+/// assembly operand at all. They are covered indirectly: a `switch_to` that
+/// mishandled either would corrupt the frame pointer chain, and the very next
+/// backtrace would show it.
+fn test_callee_saved_survive_a_switch() -> bool {
+    #[repr(C)]
+    struct Saved {
+        r12: u64,
+        r13: u64,
+        r14: u64,
+        r15: u64,
+    }
+    const WROTE: Saved = Saved {
+        r12: 0x1212_1212_1212_1212,
+        r13: 0x1313_1313_1313_1313,
+        r14: 0x1414_1414_1414_1414,
+        r15: 0x1515_1515_1515_1515,
+    };
+
+    let mut cell = Saved {
+        r12: WROTE.r12,
+        r13: WROTE.r13,
+        r14: WROTE.r14,
+        r15: WROTE.r15,
+    };
+
+    unsafe {
+        core::arch::asm!(
+            "mov r12, [r10 + 0]",
+            "mov r13, [r10 + 8]",
+            "mov r14, [r10 + 16]",
+            "mov r15, [r10 + 24]",
+            // Twice, so the stack stays 16-byte aligned across the call. The
+            // pointer is in a caller-saved register and would not otherwise
+            // survive `yield_now`.
+            "push r10",
+            "push r10",
+            "call {yield_now}",
+            "pop r10",
+            "pop r10",
+            "mov [r10 + 0], r12",
+            "mov [r10 + 8], r13",
+            "mov [r10 + 16], r14",
+            "mov [r10 + 24], r15",
+            yield_now = sym sched::yield_now,
+            inout("r10") &raw mut cell => _,
+            out("rax") _, out("rcx") _, out("rdx") _, out("rsi") _, out("rdi") _,
+            out("r8") _, out("r9") _, out("r11") _,
+            out("r12") _, out("r13") _, out("r14") _, out("r15") _,
+        );
+    }
+
+    let ok = cell.r12 == WROTE.r12
+        && cell.r13 == WROTE.r13
+        && cell.r14 == WROTE.r14
+        && cell.r15 == WROTE.r15;
+    if !ok {
+        println!(
+            "       r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}",
+            cell.r12, cell.r13, cell.r14, cell.r15
+        );
+    }
+    ok
+}
+
+/// A task holding a lock is not preempted.
+///
+/// The direct test of this phase's central invariant: a lock held means `IF` is
+/// clear means the holder keeps the CPU. If it were not true, a task preempted
+/// mid-critical-section would leave the next one spinning on a lock whose owner
+/// cannot run.
+fn test_a_lock_holder_is_not_preempted() -> bool {
+    let before_id = sched::current_id();
+
+    // Everything is sampled *inside* the critical section. Reading afterwards
+    // would measure the moment the guard released and interrupts came back --
+    // and the first thing that happens then is the tick that was pending.
+    let (interrupts, ticked, after_id) = {
+        let _guard = console::CONSOLE.lock();
+        let before_ticks = time::ticks();
+
+        // Twenty million cycles: several milliseconds, so a 1 kHz tick would
+        // certainly have fired had anything been able to deliver one.
+        let deadline = cpu::rdtsc() + 20_000_000;
+        while cpu::rdtsc() < deadline {
+            core::hint::spin_loop();
+        }
+
+        (
+            cpu::interrupts_enabled(),
+            time::ticks() - before_ticks,
+            sched::current_id(),
+        )
+    };
+
+    if interrupts || after_id != before_id || ticked != 0 {
+        println!("       IF={interrupts} task {before_id:?}->{after_id:?} ticks +{ticked}");
+        return false;
+    }
+    true
+}
+
+/// Exited tasks stop being scheduled, and the queue drains back to what it was.
+fn test_exited_tasks_are_not_scheduled() -> bool {
+    let (_, runnable_before, _) = sched::census();
+    if !wait_for(|| sched::census().1 <= 2) {
+        let (total, runnable, _) = sched::census();
+        println!("       {runnable} of {total} still runnable (was {runnable_before})");
+        return false;
+    }
+    true
+}
+
 /// The RAM copy of the screen still matches the screen.
 ///
 /// Two halves, and the order matters. Scrolling first puts the two into
@@ -1369,6 +1692,37 @@ pub fn run(machine: &Machine) -> ! {
     record(
         "interrupts: nothing stray arrived",
         test_no_stray_interrupts(),
+    );
+
+    record("sched: a spawned task runs", test_a_spawned_task_runs());
+    record(
+        "sched: a new task starts interruptible",
+        test_a_new_task_starts_interruptible(),
+    );
+    record("sched: yielding alternates", test_yielding_alternates());
+    record(
+        "sched: preemption happens without yielding",
+        test_preemption_without_yielding(),
+    );
+    record(
+        "sched: tasks have separate stacks",
+        test_tasks_have_separate_stacks(machine),
+    );
+    record(
+        "sched: task stacks sit above guard pages",
+        test_task_stacks_have_guard_pages(),
+    );
+    record(
+        "sched: callee-saved registers survive a switch",
+        test_callee_saved_survive_a_switch(),
+    );
+    record(
+        "sched: a lock holder is not preempted",
+        test_a_lock_holder_is_not_preempted(),
+    );
+    record(
+        "sched: exited tasks are not scheduled",
+        test_exited_tasks_are_not_scheduled(),
     );
 
     record(

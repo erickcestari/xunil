@@ -276,6 +276,9 @@ pub fn tasks() {
     println!("tasks");
     println!("  current       {:?}", sched::current_id());
     println!("  tasks         {total} total, {runnable} runnable");
+    sched::for_each(|id, name, state| {
+        println!("    {:?}  {name:<8} {state:?}", id);
+    });
     println!(
         "  round trip    {} switches across one yield, {cycles} cycles",
         switches - before,

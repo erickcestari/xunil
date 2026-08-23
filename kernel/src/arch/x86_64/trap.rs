@@ -369,6 +369,15 @@ pub fn report(frame: &TrapFrame) {
         frame.vector,
         frame.error_code,
     );
+    // Which task, by arithmetic on the faulting stack pointer rather than by
+    // asking the scheduler -- whose lock the faulting code might be holding.
+    match crate::task::stack_owner(frame.rsp) {
+        Some(owner) => println!(
+            "  on {owner:?}'s stack, running {:?}",
+            crate::sched::current_id()
+        ),
+        None => println!("  running {:?}", crate::sched::current_id()),
+    }
 
     match frame.vector as usize {
         PAGE_FAULT => {
