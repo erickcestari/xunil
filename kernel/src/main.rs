@@ -3,9 +3,10 @@
 //! Entered by our own UEFI bootloader, already in long mode and already in the
 //! higher half. Phase 0 proved that handoff worked; phase 1 took ownership of
 //! the descriptor tables, so a mistake produces a register dump instead of a
-//! reboot; phase 2 the physical frames; phase 3 the page tables themselves, at
-//! which point nothing the bootloader built is still in use and its memory goes
-//! back on the pile. A heap and a scheduler land on top of that.
+//! reboot; phase 2 the physical frames; phase 3 the page tables themselves; and
+//! phase 4 a heap, at which point nothing the bootloader built is still in use
+//! -- not even the handoff struct -- and all of it is back on the pile. A
+//! scheduler and userspace land on top of that.
 
 #![no_std]
 #![no_main]

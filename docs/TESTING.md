@@ -157,11 +157,20 @@ $ just test
   [ ok ] paging: splitting 2 MiB keeps the neighbours
   [ ok ] paging: the framebuffer is write-combining
   [ ok ] frames: the bootloader's memory came back
-  [ ok ] frames: the handoff survived the reclaim
+  [ ok ] heap: a box round trips
+  [ ok ] heap: a vec survives reallocation
+  [ ok ] heap: alignment is honoured
+  [ ok ] heap: allocations do not overlap
+  [ ok ] heap: exhaustion returns null
+  [ ok ] heap: freed memory is reused
+  [ ok ] heap: coalescing merges neighbours
+  [ ok ] paging: unmapping frees the page tables
+  [ ok ] frames: the handoff came back
+  [ ok ] console: the back buffer matches the screen
   [ .. ] #DF: stack overflow lands on IST1
   [ ok ] #DF: stack overflow lands on IST1
 
-  23 passed, 0 failed
+  32 passed, 0 failed
   PASS
 $ echo $?
 0
@@ -255,9 +264,42 @@ still answering. Only touching the address catches it.
 
 The others: mapping the kernel image `PRESENT|WRITABLE` in the bootloader turns
 two permission cases red and names the pages; extending the stack mapping one
-page down turns the guard case red; adding `MemoryKind::BootInfo` to the reclaim
-list turns `frames: the handoff survived the reclaim` red; skipping the reclaim
-turns `frames: the bootloader's memory came back` red.
+page down turns the guard case red; skipping the reclaim turns `frames: the
+bootloader's memory came back` red; skipping `reclaim_handoff` turns `frames:
+the handoff came back` red.
+
+## A test that passed no matter what
+
+Phase 4's back-buffer case is the second one in this file worth keeping as a
+warning, and it failed differently from the reservation test above: not by
+sampling the wrong place, but by checking after the one operation that makes the
+answer true.
+
+The first version scrolled the console and then compared the RAM copy against
+the screen. But `scroll` rebuilds the screen *from* the back buffer, so the two
+agree afterwards whatever happened before. Deleting the write-through from
+`draw_glyph` entirely — the exact bug the test exists for — left it green,
+because the only thing being compared was the output of the blit.
+
+It now scrolls to reach a known-good state, checks *that*, then draws with
+`print!` so nothing scrolls again, and compares. Deleting the write-through now
+says:
+
+```
+       after drawing, back_buffer_agrees() = Some(false)
+  [FAIL] console: the back buffer matches the screen
+```
+
+The lesson generalises: if a test's setup includes the operation that
+synchronises the two things being compared, it is checking that operation and
+nothing else. Ask what you would have to break for it to fail, and then break
+that.
+
+The heap cases were checked the same way. Removing both merge branches from the
+free list turns `heap: coalescing merges neighbours` red and leaves `heap: freed
+memory is reused` green — which is the point of having both. Making `dealloc` a
+no-op turns both red. Skipping the page-table unwind in `unmap` turns `paging:
+unmapping frees the page tables` red.
 
 ## Reading a backtrace
 

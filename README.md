@@ -10,12 +10,13 @@ either binary links against.
 $ just run-kvm
 ```
 
-## What exists today (phase 3)
+## What exists today (phase 4)
 
 A UEFI application boots, loads the kernel off the ESP, and enters a higher-half
-kernel that then takes over completely: its own descriptor tables, its own
-frame allocator, and its own page tables. By the time it halts, nothing the
-bootloader built is still in use and its 44.5 MiB is back on the pile:
+kernel that then takes over completely: its own descriptor tables, its own frame
+allocator, its own page tables, and its own heap. By the time it halts, nothing
+the bootloader built is still in use — not even the handoff struct — and all of
+it is back on the pile:
 
 ```
 xnuil bootloader (serial loopback ok)
@@ -36,30 +37,37 @@ xnuil bootloader (serial loopback ok)
 
 frame allocator
   bitmap        0x0000000001780000  16.0 KiB (4 frames)
-  frames        130757 total, 129218 free, 1539 used
-  covering      510.7 MiB, 504.7 MiB allocatable
-  reclaimed      44.5 MiB from the bootloader and its page tables
-  round trip    0x000000000010e000 taken=true zeroed=true returned=true
+  frames        130757 total, 125113 free, 5644 used
+  covering      510.7 MiB, 488.7 MiB allocatable
+  reclaimed      41.6 MiB from the bootloader and its page tables
+                  8.0 KiB from the handoff, once it was copied out
+  round trip    0x0000000002092000 taken=true zeroed=true returned=true
 
 address space
-  pml4          0x0000000000100000 cr3 0x0000000000100000 (14 table frames)
+  pml4          0x0000000000100000 cr3 0x0000000000100000 (24 table frames)
   features      nx yes  pat yes
-  .text         0xffffffff80000000 -> 0x000000001dca0000 r-x-- WriteBack 4 KiB
-  .rodata       0xffffffff80008000 -> 0x000000001dca8000 r---- WriteBack 4 KiB
-  .data         0xffffffff8000c000 -> 0x000000001dcac000 rw--- WriteBack 4 KiB
-  stack         0xffffffff7fff0000 -> 0x000000001dc90000 rw--- WriteBack 4 KiB
+  .text         0xffffffff80000000 -> 0x000000001df86000 r-x-- WriteBack 4 KiB
+  .rodata       0xffffffff80009000 -> 0x000000001df8f000 r---- WriteBack 4 KiB
+  .data         0xffffffff8000d000 -> 0x000000001df93000 rw--- WriteBack 4 KiB
+  stack         0xffffffff7fff0000 -> 0x000000001df76000 rw--- WriteBack 4 KiB
   guard         0xffffffff7ffef000 unmapped
   direct map    0xffff800000000000 -> 0x0000000000000000 rw--- WriteBack 2 MiB
   framebuffer   0xffff800080000000 -> 0x0000000080000000 rw--- WriteCombining 4 KiB
-  identity      0x000000001dca0000 unmapped
-  image alias   0xffff80001dca0000 -> 0x000000001dca0000 r---- WriteBack 4 KiB
-  round trip    0xffffff0000000000 -> Frame(0x000000000010e000) wrote=true protected=true unmapped=true
+  identity      0x000000001df86000 unmapped
+  image alias   0xffff80001df86000 -> 0x000000001df86000 r---- WriteBack 4 KiB
+  round trip    0xffffff0000000000 -> Frame(0x0000000002092000) wrote=true protected=true unmapped=true
+  tables        27 -> 25 across the unmap, 2 freed
+
+heap
+  region        0xffffc00000000000  16.0 MiB
+  in use          8.0 KiB after a 1024-element vec and a box
+  box at        0xffffc00000300360   vec contents ok=true   live=4
 
 descriptor tables
   cs 0x0008   ss 0x0010   rflags 0x00000082
   idt 256 vectors; int3 taken and returned (0 -> 1)
 
-phase 3 complete: halting.
+phase 4 complete: halting.
 ```
 
 Everything goes to COM1 *and* to a framebuffer text console. That table is read
@@ -94,7 +102,7 @@ backtrace:
 |---|---|---|
 | `boot_info/` | The `#[repr(C)]` handoff ABI. Compiled into both binaries, so it cannot drift. | any |
 | `boot/` | UEFI application: our own protocol bindings, ELF loader, page-table builder. | `x86_64-unknown-uefi` |
-| `kernel/` | The kernel: descriptor tables, trap entry, frame allocator, page tables, console, serial, spinlock. | `x86_64-unknown-none` |
+| `kernel/` | The kernel: descriptor tables, trap entry, frame allocator, page tables, heap, console, serial, spinlock. | `x86_64-unknown-none` |
 
 The bootloader's `src/uefi/` is the interesting part: `EFI_BOOT_SERVICES`,
 `EFI_SYSTEM_TABLE`, GOP and the file protocols, declared field by field with
@@ -161,8 +169,10 @@ kmain (kernel/)
    |      kernel     0xffffffff80000000  4 KiB, W^X from the linker's sections
    |      stack      just below it, guard page intact
    |      no identity map                         <- checked, then mov cr3
-   |-- free the bootloader's 44.5 MiB
-   `-- report CPU, handoff, memory, frames and mappings
+   |-- a 16 MiB heap, mapped once           <- `Vec` and `Box` work from here
+   |-- copy the memory map into a Vec       <- the last read of the handoff
+   |-- free the bootloader's 41.6 MiB, and then the handoff's own 8 KiB
+   `-- report CPU, machine, memory, frames, mappings and heap
 ```
 
 Three details in there are load-bearing and easy to get wrong:
@@ -180,6 +190,11 @@ Three details in there are load-bearing and easy to get wrong:
   cannot survive losing is translated through the old tables and the new ones
   and required to agree. A missing mapping is otherwise a triple fault on the
   next instruction fetch: no message, no backtrace, and an exit status of 0.
+- **`kmain` is two lines, and that is enforcement.** `&'static BootInfo` is
+  `Copy`, so it cannot be moved, dropped or shadowed in a way the compiler will
+  police. The kernel copies what it needs into a `Machine`, frees the memory the
+  handoff arrived in, and continues in a function that does not take one —
+  because a stale read would not fault, it would quietly succeed.
 
 ## Build and run
 
@@ -204,14 +219,15 @@ directory through QEMU's `vvfat` driver instead.
 
 ## Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md). Next up: a kernel heap behind
-`GlobalAlloc`, so `Vec` and `Box` become usable — and so the memory map can be
-copied somewhere of the kernel's own and the last of the bootloader's memory
-reclaimed with it.
+See [docs/ROADMAP.md](docs/ROADMAP.md). Next up: interrupts and time — masking
+the legacy PIC, parsing the ACPI MADT through the RSDP already in the handoff,
+bringing up the local APIC, and calibrating its timer against the PIT.
 
 ## Third-party content
 
-No code dependencies. `kernel/src/console/font.rs` contains bitmap glyphs
+No code dependencies. `alloc` and `core` both ship with the toolchain; nothing
+third-party is linked, which `just info` checks. `kernel/src/console/font.rs`
+contains bitmap glyphs
 extracted from the [Spleen](https://github.com/fcambus/spleen) font
 (BSD-2-Clause); the licence text is reproduced in that file.
 

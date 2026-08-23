@@ -130,17 +130,93 @@ alias.
 > reads are as uncached as UC ones. The fix for scrolling is a back buffer in
 > RAM, which wants phase 4.
 
-## Phase 4 — kernel heap
+## Phase 4 — kernel heap ✅
 
-Bump allocator, then a free-list, behind `GlobalAlloc`. `extern crate alloc`
-becomes usable.
+A bump allocator, then a coalescing free list, behind `GlobalAlloc`. `Vec` and
+`Box` work. The heap is one fixed 16 MiB region mapped at init and never grown,
+which is what lets the allocator be a leaf: it takes one lock, calls nothing,
+and there is no lock order to get wrong.
 
-> Everything after this gets `Vec` and `Box`. Nothing before it should.
+With a heap, the three things phase 3 deferred land too. `unmap` frees the page
+tables it empties. The memory map is copied into a `Vec` the kernel owns, so the
+last 8 KiB of the handoff goes back. And the framebuffer console keeps a copy of
+the screen in RAM, so scrolling stops reading over the bus.
 
-Wants: `unmap` to free intermediate tables once they empty, which needs a use
-count per table and nothing yet unmaps enough to care. Copying the memory map
-into a `Vec` so `MemoryKind::BootInfo` becomes reclaimable too. And a
-framebuffer back buffer in RAM, so scrolling stops reading over the bus.
+> `INVLPG` invalidates **all** paging-structure-cache entries for the current
+> PCID, regardless of which linear address they correspond to (SDM 4.10.4.1),
+> and no new entry can be created below a parent whose `P` flag is 0
+> (SDM 4.10.3.2). So freeing a page table needs no `cr3` reload — but every
+> structural store must happen *before* the single `invlpg`, and the frames must
+> go back to the allocator *after* it. Flush first and clear the parent second,
+> which is what the code did while only leaves were changing, and there is a
+> window where a speculative walk re-caches a pointer to a table about to be
+> freed. Reloading `cr3` would not have saved you: the invariant is the
+> ordering, not the instruction. On more than one core it is neither, and a
+> freed table frame cannot be reused until a shootdown has run — phase 6's
+> problem.
+>
+> This phase does *not* need the use count this file predicted. A 512-entry scan
+> has no second source of truth to keep in step, and `split` — which installs
+> 512 present entries in one loop — is exactly what a counter would have been
+> wrong about.
+>
+> A PML4 entry, once added, is never removed. That keeps the store that could
+> clear slot 256 unwriteable, and every table in the mapper is reached *through*
+> the direct map that slot provides. Phase 7 gives each process a PML4 with the
+> kernel's upper slots copied in: adding a kernel slot afterwards means a
+> process cannot see a new mapping, while removing one leaves every process
+> pointing at a freed frame.
+>
+> `&'static BootInfo` is `Copy`. It cannot be moved out of a scope, dropped, or
+> shadowed in any way the compiler will police, so "we are finished with the
+> handoff" is not something a comment or a function call can enforce — only not
+> being in scope. That is why `kmain` is two lines and `run` does not take one.
+> It needs enforcing because getting it wrong is silent: releasing a frame
+> clears a bit and nothing else, so a stale read succeeds and returns the right
+> answer, and only once something else allocates the frame does it start
+> returning `regions_len == 0` — "this machine has no memory map" rather than a
+> fault.
+>
+> Nothing on the panic path may allocate *or deallocate*. The back buffer is
+> leaked and held as `&'static mut [u32]` for exactly that: `disable_framebuffer`
+> runs when the fault reporter finds it faulted while reporting a fault, which
+> includes faulting inside the allocator with the heap lock held, and dropping a
+> `Vec` there is a hang — which is silence, the worst outcome available. For the
+> same family of reason, never allocate while holding `CONSOLE`: allocation
+> failure panics, the panic path seizes the console and locks it again, and two
+> live `&mut Console` is undefined behaviour rather than untidiness.
+>
+> `extern crate alloc` needs no `-Z build-std`, no feature gate and no
+> `#[alloc_error_handler]` — `liballoc` ships precompiled for
+> `x86_64-unknown-none` exactly as `core` does, and the default error handler
+> has been stable since 1.68. Allocation failure is
+> `panic!("memory allocation of N bytes failed")` through the ordinary handler.
+>
+> A back buffer has to be *primed by reading the screen*, not filled with
+> background. It is attached once the heap exists, forty lines into the boot
+> report, so a blank one has the first scroll blit background over everything
+> printed so far. Nothing faults; the output just vanishes the first time it
+> exceeds one screen.
+>
+> And the back buffer is **slower here**, which is worth stating plainly.
+> Measured under KVM, a scroll costs ~790k cycles with it against ~230k without
+> — three and a half times worse. QEMU's framebuffer is host RAM, so the read it
+> was invented to avoid was never crossing a bus and the blit is pure added
+> work. It is kept because scrolling happens perhaps fifty times in a boot, so
+> the whole difference is about thirteen milliseconds, and because the direction
+> reverses where the framebuffer is a PCIe BAR. The boot report prints how long
+> priming took — 1.9M cycles under KVM against 32M under TCG for the same three
+> megabytes — so the ratio comes from wherever this is actually running. Same
+> shape as phase 3's write-combining claim, which collapsed the same way.
+>
+> Both remainders of a carved block need the minimum-size rule, not just the
+> leading one. An eight-byte tail cannot describe itself and is gone forever.
+
+Wants: freeing a `Vec`-sized run of frames back to back is still 512 separate
+`is_free` bits; a contiguous `alloc_contiguous` would let the direct map serve
+2 MiB mappings without the mapper. `MemoryKind::BootInfo` is reclaimed, but
+`AcpiReclaimable` still is not — phase 5 parses those tables and can free them
+after.
 
 ## Phase 5 — interrupts and time
 
