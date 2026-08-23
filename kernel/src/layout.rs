@@ -12,6 +12,20 @@
 
 use crate::memory::VirtAddr;
 
+/// The kernel heap, and how much of it there is.
+///
+/// PML4 slot 384, chosen to be nowhere near anything else: the direct map is
+/// slot 256, the scratch page 510, the image and stack 511. A pointer that has
+/// gone wrong lands in unmapped space rather than in something load-bearing.
+///
+/// Fixed, and never grown. That is what lets the allocator be a leaf -- it
+/// takes one lock and calls nothing, so there is no lock order to get wrong and
+/// no way for an allocation to end up waiting on the mapper. 16 MiB is 3% of a
+/// 512 MiB machine and holds a framebuffer back buffer for any mode the console
+/// supports.
+pub const HEAP_BASE: VirtAddr = VirtAddr::new(0xffff_c000_0000_0000);
+pub const HEAP_SIZE: usize = 16 * 1024 * 1024;
+
 /// A slice of address space nothing else claims, for mapping something
 /// temporarily and proving it worked.
 ///

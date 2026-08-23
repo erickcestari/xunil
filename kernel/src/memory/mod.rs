@@ -156,6 +156,49 @@ pub unsafe fn map(
     with_space(|space| unsafe { space.map(page, frame, flags, caching) })
 }
 
+/// Map `count` fresh pages starting at `start`, one frame each.
+///
+/// Not expressible as `AddressSpace::map_range`, which walks a single physical
+/// base linearly: [`alloc`] hands out one frame at a time and makes no promise
+/// they are adjacent, so a contiguous *virtual* run is backed by scattered
+/// frames. Nor as a loop over [`map`], which would retake `KERNEL_SPACE` for
+/// every page -- 4096 times, for the kernel heap.
+///
+/// Transactional, unlike `map_range`: a failure part-way unmaps and frees
+/// everything it already did, so the caller is never handed a half-built
+/// region it has no way to describe.
+///
+/// # Safety
+/// Changes what a whole range of addresses means; see
+/// [`paging::AddressSpace::map`].
+pub unsafe fn map_pages(
+    start: Page,
+    count: usize,
+    flags: Flags,
+    caching: Caching,
+) -> Result<(), MapError> {
+    with_space(|space| {
+        for index in 0..count {
+            let page = start.offset(index as u64);
+            let outcome = alloc()
+                .ok_or(MapError::OutOfMemory)
+                .and_then(|frame| unsafe { space.map(page, frame, flags, caching) }.map(|_| frame));
+
+            if let Err(error) = outcome {
+                // Unwind what this call did, and only what this call did.
+                for done in 0..index {
+                    let page = start.offset(done as u64);
+                    if let Ok(frame) = unsafe { space.unmap(page) } {
+                        free(frame);
+                    }
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    })
+}
+
 /// # Safety
 /// See [`paging::AddressSpace::protect`].
 pub unsafe fn protect(page: Page, flags: Flags, caching: Caching) -> Result<(), MapError> {

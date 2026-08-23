@@ -10,10 +10,16 @@
 #![no_std]
 #![no_main]
 
+// `alloc` ships precompiled for x86_64-unknown-none, exactly as `core` does, so
+// this costs no build-std and no third-party crate. Nothing above `heap::init`
+// in `kmain` may use it.
+extern crate alloc;
+
 mod arch;
 mod backtrace;
 mod console;
 mod drivers;
+mod heap;
 mod layout;
 mod memory;
 mod report;
@@ -65,6 +71,10 @@ extern "sysv64" fn kmain(boot_info: &'static BootInfo) -> ! {
 
     // Only now: until cr3 moved, the bootloader's page tables were both in this
     // memory and in use.
+    // The mapper exists, so the heap can have somewhere to live. Nothing above
+    // this line is allowed to allocate.
+    unsafe { heap::init() };
+
     let reclaimed = memory::reclaim(boot_info);
 
     // The test build wants this context too -- a failing fault test is much

@@ -10,6 +10,10 @@ use xnuil_boot_info::{BootInfo, MemoryKind, MemoryRegion};
 
 use crate::arch::x86_64::{cpu, trap};
 use crate::console::{self, framebuffer::Color};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use crate::heap;
 use crate::layout;
 use crate::memory::table::{Caching, Flags};
 use crate::memory::{self, Frame, Page, VirtAddr};
@@ -28,6 +32,7 @@ pub fn boot(boot_info: &BootInfo, serial_present: bool, reclaimed: usize, verbos
     report_memory(boot_info, verbose);
     report_frames(reclaimed);
     report_paging(boot_info);
+    report_heap();
     report_tables();
 }
 
@@ -314,6 +319,42 @@ fn report_frames(reclaimed: usize) {
         }
         None => println!("  round trip    FAILED: no free frames"),
     }
+}
+
+/// What the heap is and that it works.
+///
+/// Allocates on purpose, the same way `report_frames` takes a frame and
+/// `report_tables` takes an `int3`: a boot that prints a heap should have
+/// proved the heap, not just described it. A `Vec` rather than a `Box` because
+/// growing one is what exercises `dealloc` -- every reallocation frees the
+/// buffer it outgrew.
+fn report_heap() {
+    let (used_before, size, _) = heap::stats();
+
+    let mut grown: Vec<u64> = Vec::new();
+    for value in 0..1024u64 {
+        grown.push(value * value);
+    }
+    let sane = grown.len() == 1024 && grown[1023] == 1023 * 1023;
+    let boxed = Box::new(0x7061_6765_645f_696eu64);
+    let boxed_addr = &*boxed as *const u64 as u64;
+
+    let (used, _, live) = heap::stats();
+    drop(grown);
+    drop(boxed);
+
+    println!();
+    println!("heap");
+    println!(
+        "  region        {:#018x} {:>9}",
+        layout::HEAP_BASE.as_u64(),
+        human_size(size as u64),
+    );
+    println!(
+        "  in use        {:>9} after a 1024-element vec and a box",
+        human_size((used - used_before) as u64),
+    );
+    println!("  box at        {boxed_addr:#018x}   vec contents ok={sane}   live={live}");
 }
 
 const ALL_KINDS: [MemoryKind; 11] = [
