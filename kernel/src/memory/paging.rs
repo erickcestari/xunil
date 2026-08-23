@@ -46,8 +46,23 @@ pub unsafe fn init_features() {
     if nx {
         unsafe { cpu::wrmsr(cpu::IA32_EFER, cpu::rdmsr(cpu::IA32_EFER) | cpu::EFER_NXE) };
     }
-    unsafe { super::table::set_features(nx, cpu::has_pat()) };
+
+    let pat = cpu::has_pat();
+    if pat {
+        unsafe { cpu::wrmsr(cpu::IA32_PAT, PAT_LAYOUT) };
+    }
+
+    unsafe { super::table::set_features(nx, pat) };
 }
+
+/// `IA32_PAT` with slot 4 changed from write-back to write-combining.
+///
+/// The reset value is `0x0007_0406_0007_0406`: WB, WT, UC-, UC, and then the
+/// same four again. Slots 0 to 3 keep their architectural meanings, so every
+/// entry that already exists means exactly what it meant; only slot 4 moves,
+/// and nothing selects slot 4 without asking for it, because reaching it needs
+/// the PAT bit that no entry sets by accident.
+const PAT_LAYOUT: u64 = 0x0007_0401_0007_0406;
 
 #[derive(Clone, Copy, Debug)]
 pub enum MapError {
@@ -674,6 +689,27 @@ fn build_kernel(boot_info: &BootInfo, live: &AddressSpace) -> Result<AddressSpac
             Caching::WriteBack,
         )?
     };
+
+    // 6. The framebuffer, write-combining rather than uncached.
+    //
+    //    WC is the only PAT type that can override an MTRR `UC` region --
+    //    WB, WT and UC- all collapse back to UC there -- which is why `PWT` and
+    //    `PCD` on their own cannot do this and the PAT has to be reprogrammed.
+    //
+    //    At 4 KiB, so the exact framebuffer bytes become WC and not a 2 MiB
+    //    rounding of them. The bootloader rounded, and said so; it had no
+    //    splitting to do better with. Write-combining ordinary RAM is legal but
+    //    weakly ordered and slow, and there is no reason to accept it here.
+    if boot_info.framebuffer.is_present() {
+        unsafe {
+            space.protect_range(
+                VirtAddr::new(boot_info.framebuffer.address),
+                framebuffer_len(boot_info),
+                Flags::WRITABLE,
+                Caching::WriteCombining,
+            )?
+        };
+    }
 
     Ok(space)
 }
