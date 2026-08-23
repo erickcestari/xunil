@@ -268,6 +268,10 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
             crate::sched::preempt();
         },
 
+        vector if vector == crate::drivers::ps2::KEYBOARD_VECTOR as usize => unsafe {
+            crate::drivers::ps2::on_interrupt()
+        },
+
         // A spurious interrupt sets no in-service bit and raises no priority,
         // so it must *not* be acknowledged: an end-of-interrupt here would
         // retire whatever real interrupt is in service instead.

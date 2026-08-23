@@ -36,6 +36,18 @@ pub enum State {
     Runnable,
     /// The one task actually executing.
     Running,
+    /// Waiting for something that is not the CPU.
+    ///
+    /// Distinct from `Runnable` in exactly one respect and it is the one that
+    /// matters: the picker will not choose it. A task that yields in a loop
+    /// until its condition holds is `Runnable` the whole time and burns every
+    /// turn it is given; a blocked task costs nothing until something wakes it.
+    ///
+    /// The difference is invisible from outside unless somebody looks, which is
+    /// why `for_each` reports it and why the tests assert on it rather than on
+    /// "did the task make progress" -- that question has the same answer either
+    /// way.
+    Blocked,
     /// Returned from its entry point. Never scheduled again.
     Exited,
 }

@@ -134,8 +134,12 @@ pub fn for_each(mut f: impl FnMut(TaskId, &str, State)) {
     }
 }
 
-/// `(tasks, still runnable, switches so far)`.
-pub fn census() -> (usize, usize, u64) {
+/// `(tasks, still alive, blocked, switches so far)`.
+///
+/// Blocked is counted separately because it is the failure this phase makes
+/// available: a task parked forever looks exactly like a task with nothing to
+/// do, and the only difference on screen is this number not coming down.
+pub fn census() -> (usize, usize, usize, u64) {
     let guard = SCHEDULER.lock();
     match guard.as_ref() {
         Some(scheduler) => (
@@ -145,9 +149,127 @@ pub fn census() -> (usize, usize, u64) {
                 .iter()
                 .filter(|task| task.state != State::Exited)
                 .count(),
+            scheduler
+                .tasks
+                .iter()
+                .filter(|task| task.state == State::Blocked)
+                .count(),
             scheduler.switches,
         ),
-        None => (0, 0, 0),
+        None => (0, 0, 0, 0),
+    }
+}
+
+/// Block until `ready` produces something.
+///
+/// The only way to block, deliberately: the interesting part is not the state
+/// change but the window around it, and a second caller open-coding it would
+/// get that window wrong.
+///
+/// # The lost wakeup
+///
+/// The condition is checked, found false, and then -- before the state can
+/// become `Blocked` -- the interrupt that would have satisfied it arrives,
+/// wakes nobody, and is gone. The task then blocks on something that has
+/// already happened, and parks forever. Nothing faults, nothing prints, and the
+/// machine looks perfectly healthy while doing nothing.
+///
+/// `IF` is clear from the check to the switch, so the interrupt cannot land in
+/// the gap. Not a lock, because the house invariant in `sync` is that no lock is
+/// ever held across a context switch -- and this switches on purpose.
+///
+/// `ready` runs with interrupts off and must be short. It will typically take a
+/// lock, which is fine: `IrqSpinLock` restores the flag it found, which here is
+/// clear.
+pub fn wait_until<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+    loop {
+        let reenable = cpu::interrupts_enabled();
+        cpu::disable_interrupts();
+
+        if let Some(value) = ready() {
+            if reenable {
+                unsafe { cpu::enable_interrupts() };
+            }
+            return value;
+        }
+
+        // Still off, and has been since `ready` said no.
+        let parked = block_current();
+
+        if reenable {
+            unsafe { cpu::enable_interrupts() };
+        }
+
+        // Nothing else was runnable, so `schedule` had nowhere to go and this
+        // task is still on the CPU with its state put back. Interrupts are on
+        // again by now, so an event can still arrive -- this degrades to a busy
+        // wait rather than to a hang, which is the right way round. It cannot
+        // happen while the idle task exists, and the idle task is spawned
+        // unconditionally; this is here for the boot where it is not.
+        if !parked {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Mark the current task blocked and give the CPU away.
+///
+/// Returns whether it actually switched. `false` means the run queue had
+/// nothing else to offer, in which case the state is put back rather than left
+/// `Blocked` -- a task marked blocked that is still running would never be
+/// chosen again by anything.
+fn block_current() -> bool {
+    {
+        let mut guard = SCHEDULER.lock();
+        let Some(scheduler) = guard.as_mut() else {
+            return false;
+        };
+        let current = scheduler.current;
+        scheduler.tasks[current].state = State::Blocked;
+    }
+
+    schedule();
+
+    let mut guard = SCHEDULER.lock();
+    let Some(scheduler) = guard.as_mut() else {
+        return false;
+    };
+    let current = scheduler.current;
+    // Woken tasks come back `Running` because `pick_next` set them so on the
+    // way in. Still `Blocked` here means `schedule` never switched.
+    if scheduler.tasks[current].state == State::Blocked {
+        scheduler.tasks[current].state = State::Running;
+        return false;
+    }
+    true
+}
+
+/// Make every blocked task runnable.
+///
+/// Safe from an interrupt handler: it takes one lock, briefly, and the lock is
+/// interrupt-safe so the handler cannot have interrupted a holder.
+///
+/// **Every** blocked task, rather than the ones waiting on whatever happened.
+/// Tracking that wants a set of ids per waitable thing, and the obvious
+/// representation -- a 64-bit mask, one bit per task -- is quietly wrong here:
+/// `MAX_TASKS` is documented as a limit on how many tasks a fault dump can
+/// *name* by arithmetic, not on how many can exist, so a task numbered 64 would
+/// be dropped from the set and sleep forever.
+///
+/// Waking everything needs no structure at all, and `wait_until` already
+/// rechecks its own condition and blocks again if it was not the one meant. The
+/// cost is one spurious round trip per blocked task per event, which with a
+/// keyboard and a handful of tasks is not measurable. It stops being free with
+/// many waiters, and that is the point at which to write the set.
+pub fn wake_all() {
+    let mut guard = SCHEDULER.lock();
+    let Some(scheduler) = guard.as_mut() else {
+        return;
+    };
+    for task in &mut scheduler.tasks {
+        if task.state == State::Blocked {
+            task.state = State::Runnable;
+        }
     }
 }
 

@@ -35,6 +35,8 @@ use crate::sync::IrqSpinLock;
 pub type Signature = [u8; 4];
 
 pub const MADT: Signature = *b"APIC";
+/// The Fixed ACPI Description Table. Signed `FACP`, not `FADT`.
+pub const FADT: Signature = *b"FACP";
 
 /// The header every table past the RSDP begins with.
 const HEADER_LEN: usize = 36;
@@ -90,6 +92,16 @@ pub struct Tables {
     /// ACPI revision from the RSDP: 0 means the 32-bit RSDT, 2+ the XSDT.
     pub revision: u8,
     pub madt: Option<Madt>,
+    /// Whether the firmware says this machine has an 8042 keyboard controller.
+    ///
+    /// `None` is a real answer and the common one here: it means no FADT was
+    /// reachable, or the one that was is too old to have the field. `just
+    /// test-pit` boots with `acpi=off` and lands there every time.
+    ///
+    /// Three states rather than two because the difference matters at the other
+    /// end. "The firmware says there is none" is a reason not to touch `0x64`;
+    /// "nobody said" is not.
+    pub eight_042: Option<bool>,
 }
 
 // Variants carry context that is read through `Debug` on the failure path, the
@@ -158,6 +170,38 @@ pub fn with<R>(f: impl FnOnce(&Tables) -> R) -> Option<R> {
     TABLES.lock().as_ref().map(f)
 }
 
+/// Whether the firmware says there is an 8042. See [`Tables::eight_042`].
+pub fn eight_042_present() -> Option<bool> {
+    with(|tables| tables.eight_042).flatten()
+}
+
+/// The first I/O APIC the firmware described.
+///
+/// One is all this kernel programs. A machine with several splits the GSI space
+/// between them and the second starts where the first leaves off; that is a
+/// real configuration and this is not it, so `ioapic::init` reports the GSIs it
+/// covers and refuses the ones it does not rather than guessing.
+pub fn first_io_apic() -> Option<IoApic> {
+    with(|tables| {
+        tables
+            .madt
+            .as_ref()
+            .and_then(|madt| madt.io_apics.first().copied())
+    })
+    .flatten()
+}
+
+/// What the firmware says about where `irq` is really wired, if anything.
+pub fn source_override(irq: u8) -> Option<SourceOverride> {
+    with(|tables| {
+        tables
+            .madt
+            .as_ref()
+            .and_then(|madt| madt.overrides.iter().find(|over| over.irq == irq).copied())
+    })
+    .flatten()
+}
+
 /// Where the local APIC's registers are, according to the firmware.
 pub fn local_apic_address() -> Option<u64> {
     with(|tables| tables.madt.as_ref().map(|madt| madt.local_apic)).flatten()
@@ -200,6 +244,7 @@ pub unsafe fn parse(machine: &Machine) -> Result<Tables, Error> {
 
     let mut signatures = Vec::new();
     let mut madt = None;
+    let mut eight_042 = None;
     for index in 0..entries {
         let offset = HEADER_LEN + index * entry_width;
         let phys = if entry_width == 8 {
@@ -217,12 +262,16 @@ pub unsafe fn parse(machine: &Machine) -> Result<Tables, Error> {
         if signature == MADT {
             madt = Some(parse_madt(sdt));
         }
+        if signature == FADT {
+            eight_042 = parse_boot_architecture(sdt);
+        }
     }
 
     Ok(Tables {
         signatures,
         revision,
         madt,
+        eight_042,
     })
 }
 
@@ -244,6 +293,29 @@ unsafe fn table<'a>(phys: u64) -> Result<&'a [u8], Error> {
         return Err(Error::BadChecksum("sdt"));
     }
     Ok(full)
+}
+
+/// The FADT's `IAPC_BOOT_ARCH` word, or `None` if this FADT cannot have one.
+///
+/// Two guards, and they are not the same guard. The field was added in ACPI
+/// 2.0, so a revision below 3 does not have it -- and the bytes at offset 109
+/// in a revision-1 FADT are not reserved, they are the tail of `DAY_ALRM`,
+/// `MON_ALRM` and `CENTURY`. Reading them and calling the result a flags word
+/// is how a machine with an 8042 gets told it has none.
+///
+/// The length check is separate because a table can be truncated at any
+/// revision, and `u16_at` past the end would panic rather than answer.
+fn parse_boot_architecture(sdt: &[u8]) -> Option<bool> {
+    const REVISION: usize = 8;
+    const IAPC_BOOT_ARCH: usize = 109;
+    /// Bit 1: "8042 present". Bit 0 is "legacy devices", which is a broader
+    /// claim about ISA in general and not the question being asked.
+    const HAS_8042: u16 = 1 << 1;
+
+    if sdt[REVISION] < 3 || sdt.len() < IAPC_BOOT_ARCH + 2 {
+        return None;
+    }
+    Some(u16_at(sdt, IAPC_BOOT_ARCH) & HAS_8042 != 0)
 }
 
 fn parse_madt(sdt: &[u8]) -> Madt {

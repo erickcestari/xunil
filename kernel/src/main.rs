@@ -25,6 +25,7 @@ mod console;
 mod drivers;
 mod fault;
 mod heap;
+mod input;
 mod layout;
 mod machine;
 mod memory;
@@ -137,6 +138,19 @@ fn run(machine: Machine) -> ! {
     // ended up with. Still nothing delivered: `IF` is clear until below.
     let timer = unsafe { time::init() };
 
+    // After the local APIC, because whether it is enabled is what decides
+    // between the two routes IRQ1 can take. Maps a register window and reads a
+    // version; unmasks nothing.
+    if let Err(error) = unsafe { arch::x86_64::ioapic::init() } {
+        println!("  io apic       not usable ({error:?}); irq1 will need the 8259");
+    }
+
+    // Still before the `sti`, so the first keystroke cannot arrive until the
+    // machine is ready for one.
+    if let Err(error) = unsafe { drivers::ps2::init() } {
+        println!("  keyboard      not usable ({error:?})");
+    }
+
     // The test build wants this context too -- a failing fault test is much
     // easier to read next to cr3 and the memory totals -- just without the
     // forty-line region dump.
@@ -178,6 +192,14 @@ fn run(machine: Machine) -> ! {
         unsafe { sched::init(machine.kernel_stack_range()) };
         sched::spawn("idle", sched::idle, 0).expect("could not spawn the idle task");
 
+        // Only when something is going to feed it. A decoder task with no
+        // keyboard blocks on the first call and never wakes, which is a task
+        // stuck `Blocked` forever -- indistinguishable on the report from the
+        // bug this phase can actually have.
+        if drivers::ps2::route() != drivers::ps2::Route::None {
+            sched::spawn("kbd", input::decoder, 0).expect("could not spawn the decoder task");
+        }
+
         // After the scheduler exists, because the moment it is runnable the
         // timer can preempt into it.
         if let Some(process) = init {
@@ -207,8 +229,19 @@ fn run(machine: Machine) -> ! {
     {
         println!();
         console::set_color(Color::YELLOW);
-        println!("phase 7 complete: init.elf is in ring 3, calling in through syscall.");
+        match drivers::ps2::route() {
+            drivers::ps2::Route::None => {
+                println!("phase 8: no keyboard. Nothing to type into.")
+            }
+            _ => println!("phase 8 complete: type, and it echoes."),
+        }
         console::set_color(Color::WHITE);
+
+        // The reader. Only here: under `--features selftest` it would race the
+        // suite for the console and interleave keystrokes with results.
+        if drivers::ps2::route() != drivers::ps2::Route::None {
+            sched::spawn("echo", input::echo, 0).expect("could not spawn the echo task");
+        }
 
         // Not `halt_forever`. The machine now idles rather than stopping: the
         // idle task halts, the timer wakes it, and finding nothing to do it

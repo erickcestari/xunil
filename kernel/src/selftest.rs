@@ -17,9 +17,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use xnuil_boot_info::MemoryKind;
 
 use crate::acpi;
-use crate::arch::x86_64::{apic, cpu, percpu, pic, syscall};
+use crate::arch::x86_64::{apic, cpu, ioapic, percpu, pic, syscall};
 use crate::arch::x86_64::{gdt, qemu, trap};
 use crate::console::{self, framebuffer::Color};
+use crate::drivers::ps2;
+use crate::input;
 use crate::layout;
 use crate::machine::Machine;
 use crate::memory::addr::PhysAddr;
@@ -30,6 +32,7 @@ use crate::process::Placement;
 use crate::report;
 use crate::sched;
 use crate::task;
+use crate::task::State;
 use crate::time;
 use crate::uaccess;
 use crate::{print, println};
@@ -1344,6 +1347,16 @@ fn test_the_acpi_tables_checksum(machine: &Machine) -> bool {
         println!("       running on the apic timer with no madt to have found it in");
         return false;
     }
+
+    // A reachable FADT must produce an answer. The two guards in
+    // `parse_boot_architecture` are both conditions under which it correctly
+    // declines -- and both are also what a parser that had the offset wrong
+    // would hide behind, so "we found the table and still said nothing" is the
+    // interesting failure rather than a tidy one.
+    if tables.signatures.contains(&acpi::FADT) && tables.eight_042.is_none() {
+        println!("       a fadt is present but said nothing about the 8042");
+        return false;
+    }
     true
 }
 
@@ -1369,11 +1382,19 @@ fn test_the_local_apic_is_healthy() -> bool {
     true
 }
 
-/// The 8259s are masked shut on the APIC path, and open on exactly IRQ0 on the
-/// fallback.
+/// The 8259s are masked shut on the APIC path, and open on exactly the lines
+/// the fallback needs.
+///
+/// The mask is the whole assertion, and it is worth stating positively: on the
+/// APIC path *nothing* comes through the 8259, and on the fallback exactly IRQ0
+/// and IRQ1 do. A line that quietly opened would deliver into `unexpected`, and
+/// while `interrupts: nothing stray arrived` would eventually catch it, this
+/// says which line before anything has to arrive.
 fn test_the_pic_is_where_it_should_be() -> bool {
     let (master, slave) = pic::masks();
     let want_master = match time::source() {
+        // IRQ0 for the 8254, and IRQ1 for the keyboard if it came up.
+        time::Source::Pit if ps2::route() == ps2::Route::Pic => 0xfc,
         time::Source::Pit => 0xfe,
         _ => 0xff,
     };
@@ -1497,6 +1518,206 @@ extern "C" fn task_spinner(_: u64) {
     while !SPIN_STOP.load(Ordering::Relaxed) && cpu::rdtsc() < deadline {
         core::hint::spin_loop();
     }
+}
+
+/// Set by the blocked test task once something releases it.
+static BLOCKER_RAN: AtomicU64 = AtomicU64::new(0);
+/// What it is waiting for.
+static BLOCKER_RELEASE: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn blocker(_: u64) {
+    sched::wait_until(|| BLOCKER_RELEASE.load(Ordering::Relaxed).then_some(()));
+    BLOCKER_RAN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A blocked task is off the run queue, and a wake puts it back.
+///
+/// Two records from one setup, because the second is meaningless without the
+/// first: a task that "woke up" having never actually been asleep is a task that
+/// was spinning, and the counter alone cannot tell the difference.
+///
+/// So the first half asserts the *state* rather than the absence of progress.
+/// A task with nothing to do makes no progress either, and phase 6's lesson was
+/// that a test which cannot distinguish those two is a test that passes for the
+/// wrong reason. `for_each` is what makes `Blocked` observable at all.
+fn test_blocking(record: &mut impl FnMut(&str, bool)) {
+    let Ok(id) = sched::spawn("blocker", blocker, 0) else {
+        record("sched: a blocked task is not scheduled", false);
+        record("sched: a wake makes a blocked task runnable", false);
+        return;
+    };
+
+    // Enough turns that a spinning task would certainly have run.
+    for _ in 0..50 {
+        sched::yield_now();
+    }
+
+    let mut state = None;
+    sched::for_each(|task, _, task_state| {
+        if task == id {
+            state = Some(task_state);
+        }
+    });
+
+    let asleep = state == Some(State::Blocked) && BLOCKER_RAN.load(Ordering::Relaxed) == 0;
+    if !asleep {
+        println!(
+            "       {state:?} after 50 yields, ran {}",
+            BLOCKER_RAN.load(Ordering::Relaxed)
+        );
+    }
+    record("sched: a blocked task is not scheduled", asleep);
+
+    BLOCKER_RELEASE.store(true, Ordering::Relaxed);
+    sched::wake_all();
+    let woke = wait_for(|| BLOCKER_RAN.load(Ordering::Relaxed) == 1);
+    record("sched: a wake makes a blocked task runnable", woke);
+}
+
+/// IRQ1 is programmed into whichever controller is carrying it.
+///
+/// Read back rather than remembered. Programming an interrupt controller is the
+/// archetypal thing that looks like it worked because nothing contradicts it,
+/// and until a key is pressed nothing does.
+fn test_irq1_is_routed() -> bool {
+    match ps2::route() {
+        ps2::Route::IoApic => {
+            let route = ioapic::route_for_irq(1, ps2::KEYBOARD_VECTOR);
+            let Ok((low, high)) = ioapic::redirection(route.gsi) else {
+                println!("       gsi {} has no redirection entry", route.gsi);
+                return false;
+            };
+            // Vector, unmasked, edge-triggered, active high, delivered to this
+            // CPU. All five, because any one of them wrong is a keyboard that
+            // does not work and four registers that look fine.
+            let ok = low & 0xff == ps2::KEYBOARD_VECTOR as u32
+                && !ioapic::is_masked(route.gsi)
+                && low & (1 << 15) == 0
+                && low & (1 << 13) == 0
+                && high >> 24 == apic::id();
+            if !ok {
+                println!("       gsi {} entry {low:#010x} {high:#010x}", route.gsi);
+            }
+            ok
+        }
+        ps2::Route::Pic => {
+            let (master, _) = pic::masks();
+            let ok = master & 0b10 == 0;
+            if !ok {
+                println!("       8259 master mask {master:#04x} still hides irq1");
+            }
+            ok
+        }
+        ps2::Route::None => {
+            println!("       no keyboard was routed at all");
+            false
+        }
+    }
+}
+
+/// A scancode pushed into the controller comes out the other end as a key.
+///
+/// The only end-to-end case, and the one that needs the `0xd2` trick: `just
+/// test` runs with `-display none` and stdin from `/dev/null`, and there is no
+/// QMP socket to press a key through. So the key is pressed from in here, and
+/// what it exercises is the real controller raising a real IRQ1 into the real
+/// handler, the real ring, and the real decoder task.
+///
+/// `0x1e` is `a`. Everything else about the decoder is checked as a pure
+/// function below, because a table is not worth an interrupt apiece.
+fn test_an_injected_scancode_becomes_a_key() -> bool {
+    if ps2::route() == ps2::Route::None {
+        println!("       no keyboard");
+        return false;
+    }
+
+    let scancodes = ps2::SCANCODES.load(Ordering::Relaxed);
+    if unsafe { ps2::inject(0x1e) }.is_err() {
+        println!("       the controller would not take the injection");
+        return false;
+    }
+
+    if !wait_for(|| ps2::SCANCODES.load(Ordering::Relaxed) > scancodes) {
+        println!("       the interrupt never arrived");
+        return false;
+    }
+    if !wait_for(|| input::pending() > 0) {
+        println!("       the scancode arrived but never decoded");
+        return false;
+    }
+
+    // Safe to call: `pending` said there is one, and in a test build nothing
+    // else reads -- the echo task is not spawned.
+    let key = input::read();
+    if key != input::Key::Char('a') {
+        println!("       decoded {key:?}, wanted Char('a')");
+        return false;
+    }
+
+    // And the release, which must produce nothing, or every keystroke doubles.
+    let scancodes = ps2::SCANCODES.load(Ordering::Relaxed);
+    if unsafe { ps2::inject(0x9e) }.is_err() {
+        return false;
+    }
+    if !wait_for(|| ps2::SCANCODES.load(Ordering::Relaxed) > scancodes) {
+        println!("       the release never arrived");
+        return false;
+    }
+    // Give the decoder a turn to have produced something, then check it did not.
+    for _ in 0..20 {
+        sched::yield_now();
+    }
+    if input::pending() != 0 {
+        println!("       a release produced {:?}", input::read());
+        return false;
+    }
+    true
+}
+
+/// The decoder, as a table.
+///
+/// Fed directly rather than through the controller. The wire is covered once,
+/// above; these are the cases where the interesting thing is which byte means
+/// what, and pressing forty keys through an interrupt apiece would test the same
+/// wire forty times and the table no better.
+fn test_the_decoder() -> bool {
+    use input::{Decoder, Key};
+
+    // (scancodes to feed, what the last one should produce)
+    let cases: [(&[u8], Option<Key>); 12] = [
+        (&[0x1e], Some(Key::Char('a'))),
+        (&[0x02], Some(Key::Char('1'))),
+        // A release is not a key, however much it looks like one.
+        (&[0x9e], None),
+        // Shift down, then the key. Shift itself produces nothing.
+        (&[0x2a], None),
+        (&[0x2a, 0x1e], Some(Key::Char('A'))),
+        (&[0x2a, 0x02], Some(Key::Char('!'))),
+        // Shift released again, so the same code goes back to lowercase.
+        (&[0x2a, 0xaa, 0x1e], Some(Key::Char('a'))),
+        // Caps is a latch, and shift inverts it rather than overriding it.
+        (&[0x3a, 0x1e], Some(Key::Char('A'))),
+        (&[0x3a, 0x2a, 0x1e], Some(Key::Char('a'))),
+        // Ctrl-C, as a terminal produces it.
+        (&[0x1d, 0x2e], Some(Key::Char('\x03'))),
+        // Extended: the prefix alone is nothing, and the pair is an arrow.
+        (&[0xe0], None),
+        (&[0xe0, 0x48], Some(Key::Up)),
+    ];
+
+    let mut ok = true;
+    for (codes, want) in cases {
+        let mut decoder = Decoder::new();
+        let mut got = None;
+        for &code in codes {
+            got = decoder.feed(code);
+        }
+        if got != want {
+            println!("       {codes:02x?} decoded {got:?}, wanted {want:?}");
+            ok = false;
+        }
+    }
+    ok
 }
 
 /// Wait for `check`, yielding, bounded by the timestamp counter.
@@ -1639,7 +1860,7 @@ fn test_tasks_have_separate_stacks(machine: &Machine) -> bool {
 /// page` gives: the translate alone would pass on an address space where the
 /// stack itself had gone missing.
 fn test_task_stacks_have_guard_pages() -> bool {
-    let (total, _, _) = sched::census();
+    let (total, _, _, _) = sched::census();
     for id in 1..total as u64 {
         let (low, _) = task::stack_range(task::TaskId(id));
         let guard = VirtAddr::new(low - Page::SIZE);
@@ -1767,11 +1988,21 @@ fn test_a_lock_holder_is_not_preempted() -> bool {
 }
 
 /// Exited tasks stop being scheduled, and the queue drains back to what it was.
+///
+/// The floor is computed rather than written down. Task 0 and idle are always
+/// here; the decoder joins them when there is a keyboard, and it is `Blocked`
+/// forever by design rather than finished. A hardcoded number was fine until
+/// this phase added a task that never exits, and it would have gone red for a
+/// reason that has nothing to do with what it is testing.
 fn test_exited_tasks_are_not_scheduled() -> bool {
-    let (_, runnable_before, _) = sched::census();
-    if !wait_for(|| sched::census().1 <= 2) {
-        let (total, runnable, _) = sched::census();
-        println!("       {runnable} of {total} still runnable (was {runnable_before})");
+    let permanent = 2 + usize::from(ps2::route() != ps2::Route::None);
+    let (_, alive_before, _, _) = sched::census();
+    if !wait_for(|| sched::census().1 <= permanent) {
+        let (total, alive, blocked, _) = sched::census();
+        println!(
+            "       {alive} of {total} still alive ({blocked} blocked), was {alive_before}, \
+             floor {permanent}"
+        );
         return false;
     }
     true
@@ -2038,6 +2269,14 @@ pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
         "apic: the local apic is enabled and quiet",
         test_the_local_apic_is_healthy(),
     );
+    record("keyboard: irq1 is routed", test_irq1_is_routed());
+    record(
+        "keyboard: an injected scancode becomes a key",
+        test_an_injected_scancode_becomes_a_key(),
+    );
+    record("keyboard: the decoder", test_the_decoder());
+    test_blocking(&mut |name, ok| record(name, ok));
+
     record(
         "pic: the legacy controller is where it should be",
         test_the_pic_is_where_it_should_be(),

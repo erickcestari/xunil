@@ -14,8 +14,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::acpi;
-use crate::arch::x86_64::apic;
+use crate::arch::x86_64::{apic, ioapic, pic};
 use crate::heap;
+use crate::input;
 use crate::layout;
 use crate::machine::Machine;
 use crate::memory::table::{Caching, Flags};
@@ -46,6 +47,7 @@ pub fn boot(
     report_heap();
     report_acpi();
     report_time();
+    report_keyboard();
     report_tables();
 }
 
@@ -179,6 +181,15 @@ fn report_acpi() {
         }
         println!();
 
+        println!(
+            "  8042          {}",
+            match tables.eight_042 {
+                Some(true) => "present, according to the fadt",
+                Some(false) => "absent, according to the fadt",
+                None => "not stated; no fadt, or one too old to say",
+            }
+        );
+
         match &tables.madt {
             Some(madt) => {
                 println!(
@@ -226,6 +237,73 @@ fn report_acpi() {
 /// Prints both the tick count and the wall clock deliberately. They measure
 /// different things and the gap between them is the diagnosis for a missed
 /// end-of-interrupt: uptime keeps advancing while ticks stop.
+/// Where IRQ1 goes, read back out of the controller rather than remembered.
+///
+/// Programming an interrupt controller is the archetypal thing that appears to
+/// have worked because nothing contradicts it. The register is the only witness,
+/// and printing it is what turns "we wrote a redirection entry" into "here is
+/// the redirection entry".
+fn report_keyboard() {
+    use crate::drivers::ps2;
+
+    println!();
+    println!("keyboard");
+    println!("  route         {}", ps2::route().name());
+
+    match ps2::route() {
+        ps2::Route::IoApic => {
+            let (base, entries) = ioapic::coverage();
+            println!("  io apic       gsi {base}..{}", base + entries);
+            let route = ioapic::route_for_irq(1, ps2::KEYBOARD_VECTOR);
+            match ioapic::redirection(route.gsi) {
+                Ok((low, high)) => println!(
+                    "  gsi {:<9} vector {:#04x}  {}  {}  {}  dest {}",
+                    route.gsi,
+                    low & 0xff,
+                    if low & (1 << 15) != 0 {
+                        "level"
+                    } else {
+                        "edge"
+                    },
+                    if low & (1 << 13) != 0 { "low" } else { "high" },
+                    if ioapic::is_masked(route.gsi) {
+                        "MASKED"
+                    } else {
+                        "unmasked"
+                    },
+                    high >> 24,
+                ),
+                Err(error) => println!("  gsi {:<9} unreadable ({error:?})", route.gsi),
+            }
+        }
+        ps2::Route::Pic => {
+            let (master, _) = pic::masks();
+            println!(
+                "  8259 master   masks {master:#04x}, irq1 {}",
+                if master & 0b10 == 0 {
+                    "unmasked"
+                } else {
+                    "MASKED"
+                },
+            );
+        }
+        ps2::Route::None => {}
+    }
+
+    println!(
+        "  scancodes     {} seen, {} dropped, {} waiting to decode",
+        ps2::SCANCODES.load(Ordering::Relaxed),
+        ps2::DROPPED.load(Ordering::Relaxed),
+        ps2::pending(),
+    );
+    println!(
+        "  keys          {} decoded, {} dropped, {} waiting to be read",
+        input::DECODED.load(Ordering::Relaxed),
+        input::KEYS_DROPPED.load(Ordering::Relaxed),
+        input::pending(),
+    );
+}
+
 fn report_time() {
     let (apic_hz, tsc_hz) = time::frequencies();
     println!();
@@ -267,16 +345,16 @@ pub fn clock_round_trip() {
 /// scheduler should have proved that switching happens, not merely that a run
 /// queue exists.
 pub fn tasks() {
-    let before = sched::census().2;
+    let before = sched::census().3;
     let started = cpu::rdtsc();
     sched::yield_now();
     let cycles = cpu::rdtsc() - started;
-    let (total, runnable, switches) = sched::census();
+    let (total, alive, blocked, switches) = sched::census();
 
     println!();
     println!("tasks");
     println!("  current       {:?}", sched::current_id());
-    println!("  tasks         {total} total, {runnable} runnable");
+    println!("  tasks         {total} total, {alive} alive, {blocked} blocked");
     sched::for_each(|id, name, state| {
         println!("    {:?}  {name:<8} {state:?}", id);
     });
