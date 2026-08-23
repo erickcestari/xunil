@@ -26,8 +26,14 @@ use crate::println;
 /// that the test build does not want but the totals below it still are.
 /// `reclaimed` is what `memory::reclaim` recovered, which the totals above it
 /// cannot show: the region list still calls that memory `bootloader`.
-pub fn boot(machine: &Machine, reclaimed: usize, handoff: usize, verbose: bool) {
-    banner(machine.serial_present);
+pub fn boot(
+    machine: &Machine,
+    reclaimed: usize,
+    handoff: usize,
+    back_buffer: Option<u64>,
+    verbose: bool,
+) {
+    banner(machine.serial_present, back_buffer);
     report_cpu();
     report_handoff(machine);
     report_memory(machine, verbose);
@@ -165,7 +171,7 @@ fn report_tables() {
     println!("  idt 256 vectors; int3 taken and returned ({before} -> {after})");
 }
 
-fn banner(serial_present: bool) {
+fn banner(serial_present: bool, back_buffer: Option<u64>) {
     console::set_color(Color::CYAN);
     println!();
     println!(
@@ -177,6 +183,17 @@ fn banner(serial_present: bool) {
     match console::framebuffer_size() {
         Some((columns, rows)) => println!("  console: {columns}x{rows} chars"),
         None => println!("  console: serial only"),
+    }
+    // Priming reads the whole framebuffer, which is the one direction the back
+    // buffer exists to avoid, so the cycle count is the measurement rather than
+    // a curiosity. `agrees` is the same idiom as the int3 and the frame round
+    // trip: having printed that there is a back buffer, prove it tracks.
+    match (back_buffer, console::back_buffer_agrees()) {
+        (Some(cycles), agrees) => println!(
+            "  back buffer: primed from the screen in {cycles} cycles, agrees={}",
+            agrees.unwrap_or(false),
+        ),
+        (None, _) => println!("  back buffer: none"),
     }
     if console::has_serial() && !serial_present {
         println!("  warning: COM1 failed loopback; output may be going nowhere");

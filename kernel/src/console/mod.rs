@@ -8,6 +8,8 @@
 pub mod font;
 pub mod framebuffer;
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::fmt::{self, Write};
 
 use xnuil_boot_info::FramebufferInfo;
@@ -33,6 +35,10 @@ impl Console {
         if let Some(fb) = &mut self.framebuffer {
             fb.set_foreground(color);
         }
+    }
+
+    fn framebuffer_len(&self) -> Option<usize> {
+        self.framebuffer.as_ref().map(Framebuffer::len)
     }
 
     pub fn framebuffer_size(&self) -> Option<(usize, usize)> {
@@ -122,6 +128,53 @@ pub fn seize() {
     if CONSOLE.try_lock().is_none() {
         unsafe { CONSOLE.force_unlock() };
     }
+}
+
+/// Give the framebuffer console a copy of the screen in RAM.
+///
+/// Returns whether it got one: there may be no framebuffer, and the allocation
+/// may fail on a panel big enough that a copy of it does not fit in the heap.
+/// Neither is fatal -- the console works without this, more slowly.
+///
+/// The allocation deliberately happens **outside** the console lock. Failing to
+/// allocate panics, the panic path seizes the console and locks it again, and
+/// two live `&mut Console` at once is undefined behaviour rather than merely
+/// untidy. `try_reserve` keeps it from getting that far, and doing it out here
+/// means even a panic from somewhere else in the expression is safe.
+///
+/// The buffer is primed from the framebuffer rather than filled with
+/// background, because by the time there is a heap the screen already has the
+/// boot report on it. See `Framebuffer::attach_back_buffer`.
+pub fn enable_back_buffer() -> Option<u64> {
+    let len = CONSOLE.lock().framebuffer_len()?;
+
+    let mut storage: Vec<u32> = Vec::new();
+    if storage.try_reserve_exact(len).is_err() {
+        return None;
+    }
+    storage.resize(len, 0);
+    let storage: &'static mut [u32] = Box::leak(storage.into_boxed_slice());
+
+    let mut console = CONSOLE.lock();
+    let fb = console.framebuffer.as_mut()?;
+
+    // Read what is already on screen into it, and time it. This is the one
+    // place the kernel reads the framebuffer rather than writing it, so the
+    // number is the only direct measure of how expensive that direction is on
+    // whatever this is running on -- which is the entire premise of having a
+    // back buffer at all.
+    let start = crate::arch::x86_64::cpu::rdtsc();
+    storage.copy_from_slice(fb.front_snapshot());
+    let cycles = crate::arch::x86_64::cpu::rdtsc() - start;
+
+    fb.attach_back_buffer(storage);
+    Some(cycles)
+}
+
+/// Whether the back buffer still matches the screen, or `None` if there is no
+/// back buffer to check.
+pub fn back_buffer_agrees() -> Option<bool> {
+    CONSOLE.lock().framebuffer.as_ref()?.back_buffer_agrees()
 }
 
 /// Stop writing to the framebuffer, for good.

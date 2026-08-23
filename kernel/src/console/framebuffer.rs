@@ -21,6 +21,9 @@ impl Color {
 
 pub struct Framebuffer {
     info: FramebufferInfo,
+    /// A copy of the screen in ordinary RAM, once there is a heap to put one
+    /// in. See [`attach_back_buffer`](Self::attach_back_buffer).
+    back: Option<&'static mut [u32]>,
     columns: usize,
     rows: usize,
     column: usize,
@@ -38,6 +41,7 @@ impl Framebuffer {
         let rows = info.height as usize / GLYPH_HEIGHT;
         let mut fb = Self {
             info,
+            back: None,
             columns,
             rows,
             column: 0,
@@ -61,29 +65,98 @@ impl Framebuffer {
         self.info.encode(color.0, color.1, color.2)
     }
 
-    fn pixels(&mut self) -> &mut [u32] {
-        // The framebuffer is 32 bpp and the bootloader guarantees a linear
-        // mapping, so a u32 slice is the natural view of it.
-        let len = (self.info.stride as usize) * (self.info.height as usize);
-        unsafe { core::slice::from_raw_parts_mut(self.info.address as *mut u32, len) }
+    /// How many `u32`s the screen is.
+    pub const fn len(&self) -> usize {
+        (self.info.stride as usize) * (self.info.height as usize)
+    }
+
+    /// The framebuffer itself.
+    ///
+    /// `&'static mut` from a fixed address rather than borrowed from `self`,
+    /// which is the same honesty `PageTable::at` already applies to page
+    /// tables: this is MMIO reached through a constant, and pretending it is
+    /// owned by the struct only makes `scroll` unable to hold it and the back
+    /// buffer at the same time.
+    fn front(&self) -> &'static mut [u32] {
+        unsafe { core::slice::from_raw_parts_mut(self.info.address as *mut u32, self.len()) }
+    }
+
+    /// What is on screen right now, for priming a back buffer from.
+    pub fn front_snapshot(&self) -> &'static [u32] {
+        self.front()
+    }
+
+    /// Give the console somewhere in RAM to keep a copy of the screen.
+    ///
+    /// `storage` arrives already holding what is on screen. It has to: this is
+    /// called once the heap exists, which is forty lines into the boot report,
+    /// and a buffer that started blank would have the first `scroll` blit
+    /// background over everything printed so far. Nothing would fault; the
+    /// output would simply vanish the first time it exceeded one screen, which
+    /// is exactly when nobody is watching.
+    ///
+    /// The storage is leaked rather than owned, and that is deliberate. The
+    /// fault reporter calls `console::disable_framebuffer` when it discovers it
+    /// faulted while reporting a fault -- which includes faulting inside the
+    /// allocator, with the heap lock held. Dropping a `Vec` there would take
+    /// that lock again and hang, and a hang on the panic path is silence.
+    pub fn attach_back_buffer(&mut self, storage: &'static mut [u32]) {
+        debug_assert_eq!(storage.len(), self.len());
+        self.back = Some(storage);
+    }
+
+    /// Does the RAM copy still agree with the screen?
+    ///
+    /// `None` when there is no back buffer. This is the only way to check the
+    /// write-through actually writes through: every path that touches pixels
+    /// has to touch both, and one that forgets shows up as a screen that
+    /// slowly diverges from what the kernel thinks it drew -- invisible until
+    /// the next scroll blits the stale copy over the real thing.
+    pub fn back_buffer_agrees(&self) -> Option<bool> {
+        let back = self.back.as_deref()?;
+        Some(back == self.front_snapshot())
     }
 
     pub fn clear(&mut self) {
         let background = self.encode(self.background);
-        self.pixels().fill(background);
+        if let Some(back) = self.back.as_deref_mut() {
+            back.fill(background);
+        }
+        self.front().fill(background);
         self.column = 0;
         self.row = 0;
     }
 
+    /// Move the screen up one line.
+    ///
+    /// With a back buffer this is a copy within RAM and then one sequential
+    /// write out. Without one it is a `copy_within` *on the framebuffer*, which
+    /// reads every pixel back over the bus -- and on real hardware the
+    /// framebuffer is a PCIe BAR, where reads are the expensive direction.
     fn scroll(&mut self) {
         let stride = self.info.stride as usize;
         let line = stride * GLYPH_HEIGHT;
         let used = stride * self.rows * GLYPH_HEIGHT;
         let background = self.encode(self.background);
 
-        let pixels = self.pixels();
-        pixels.copy_within(line..used, 0);
-        pixels[used - line..used].fill(background);
+        // `front()` is taken before the back buffer is borrowed: it does not
+        // come from `self`, so the two do not alias as far as anything but the
+        // borrow checker is concerned.
+        let pixels = self.front();
+        match self.back.as_deref_mut() {
+            Some(back) => {
+                back.copy_within(line..used, 0);
+                back[used - line..used].fill(background);
+                // Only the rows that hold text. The remainder below the last
+                // full row never changes, so blitting it would be bus traffic
+                // for nothing.
+                pixels[..used].copy_from_slice(&back[..used]);
+            }
+            None => {
+                pixels.copy_within(line..used, 0);
+                pixels[used - line..used].fill(background);
+            }
+        }
 
         self.row = self.rows - 1;
     }
@@ -104,13 +177,23 @@ impl Framebuffer {
         let foreground = self.encode(self.foreground);
         let background = self.encode(self.background);
 
-        let pixels = self.pixels();
+        // Write-through: the glyph lands in RAM *and* on screen, so everything
+        // printed is visible immediately. Keeping the back buffer authoritative
+        // and flushing later would be fewer stores and would lose whatever had
+        // not been flushed when the machine died -- and this console is the
+        // debugger.
+        let pixels = self.front();
+        let mut back = self.back.as_deref_mut();
         for (dy, bits) in rows.iter().enumerate() {
             let start = (y + dy) * stride + x;
             for dx in 0..GLYPH_WIDTH {
                 // Bit 7 is the leftmost pixel.
                 let lit = bits & (0x80 >> dx) != 0;
-                pixels[start + dx] = if lit { foreground } else { background };
+                let colour = if lit { foreground } else { background };
+                pixels[start + dx] = colour;
+                if let Some(back) = back.as_deref_mut() {
+                    back[start + dx] = colour;
+                }
             }
         }
     }

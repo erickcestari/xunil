@@ -162,6 +162,29 @@ read_control_register!(read_cr2, "cr2");
 /// time the caller reads it, `rsp` has already moved. That is enough for the
 /// one thing it is for: checking that the stack is mapped where it is expected
 /// to be.
+/// The timestamp counter, serialised against earlier instructions.
+///
+/// `lfence` first because `rdtsc` is not ordered against anything: without it
+/// the CPU is free to read the counter before the work being measured has
+/// finished, which makes short measurements read as absurdly fast.
+///
+/// A cycle count, not a wall clock. It is only comparable against another
+/// reading on the same machine, which is all anything here wants it for --
+/// phase 5 brings a real clock.
+pub fn rdtsc() -> u64 {
+    let (low, high): (u32, u32);
+    unsafe {
+        core::arch::asm!(
+            "lfence",
+            "rdtsc",
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack),
+        );
+    }
+    ((high as u64) << 32) | (low as u64)
+}
+
 pub fn read_rsp() -> u64 {
     let value: u64;
     unsafe {

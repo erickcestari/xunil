@@ -102,10 +102,21 @@ fn run(machine: Machine) -> ! {
     // own copy, and the memory being freed is what it was copied out of.
     let handoff = memory::reclaim_handoff(&machine.regions);
 
+    // Wants the heap, so it cannot happen up in `bring_up` -- which is exactly
+    // why the back buffer has to be primed from what is already on screen
+    // rather than started blank.
+    let back_buffer = console::enable_back_buffer();
+
     // The test build wants this context too -- a failing fault test is much
     // easier to read next to cr3 and the memory totals -- just without the
     // forty-line region dump.
-    report::boot(&machine, reclaimed, handoff, !cfg!(feature = "selftest"));
+    report::boot(
+        &machine,
+        reclaimed,
+        handoff,
+        back_buffer,
+        !cfg!(feature = "selftest"),
+    );
 
     #[cfg(feature = "selftest")]
     selftest::run(&machine);

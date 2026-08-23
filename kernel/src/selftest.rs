@@ -21,7 +21,7 @@ use crate::memory::addr::PhysAddr;
 use crate::memory::paging::AddressSpace;
 use crate::memory::table::{Caching, Flags, PageSize};
 use crate::memory::{self, Frame, Page, VirtAddr};
-use crate::println;
+use crate::{print, println};
 
 static PASSED: AtomicU32 = AtomicU32::new(0);
 static FAILED: AtomicU32 = AtomicU32::new(0);
@@ -742,6 +742,51 @@ fn test_the_bootloader_memory_came_back(machine: &Machine) -> bool {
     true
 }
 
+/// The RAM copy of the screen still matches the screen.
+///
+/// Two halves, and the order matters. Scrolling first puts the two into
+/// agreement by construction -- `scroll` rebuilds the screen *from* the back
+/// buffer -- so a check that stopped there would pass no matter what, which the
+/// first version of this test did. The glyphs printed afterwards are the actual
+/// subject: every path that touches pixels has to touch both buffers, and one
+/// that writes only to the screen diverges from that point on. It stays
+/// invisible until the next scroll blits the stale copy over the real thing.
+///
+/// `print!` rather than `println!` for the same reason: a newline on the last
+/// row scrolls, and scrolling would paper over exactly what is being looked for.
+///
+/// Passing vacuously without a back buffer is deliberate. A machine whose
+/// framebuffer will not fit in the heap is not a failing machine.
+fn test_the_back_buffer_matches_the_screen() -> bool {
+    let Some((_, rows)) = console::framebuffer_size() else {
+        return true;
+    };
+    if console::back_buffer_agrees().is_none() {
+        return true;
+    }
+
+    // One row past a full screen, so `scroll` has certainly run, and the two
+    // buffers are known to agree going in.
+    for _ in 0..=rows {
+        println!();
+    }
+    if console::back_buffer_agrees() != Some(true) {
+        println!("       the buffers disagree straight after a scroll");
+        return false;
+    }
+
+    // Now draw, without letting it scroll again.
+    print!("back buffer check");
+
+    match console::back_buffer_agrees() {
+        Some(true) => true,
+        other => {
+            println!("       after drawing, back_buffer_agrees() = {other:?}");
+            false
+        }
+    }
+}
+
 /// ...and this time the handoff came back with it.
 ///
 /// The inverse of what this case asserted in phase 3, and the inversion is the
@@ -866,6 +911,10 @@ pub fn run(machine: &Machine) -> ! {
     record(
         "frames: the handoff came back",
         test_the_handoff_came_back(machine),
+    );
+    record(
+        "console: the back buffer matches the screen",
+        test_the_back_buffer_matches_the_screen(),
     );
 
     // Terminal by nature: there is no returning from a stack overflow, so this
