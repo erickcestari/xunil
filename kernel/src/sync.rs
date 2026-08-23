@@ -11,12 +11,30 @@
 //!
 //! # The rule
 //!
-//! **A lock a handler can take must be interrupt-safe, and a handler must not
-//! be able to take one that is not.** Both halves are load-bearing. Today
-//! `CONSOLE` is the only lock on the first side of that line, because
-//! `trap::dispatch` prints; `ALLOCATOR`, `KERNEL_SPACE` and the heap are on the
-//! second, because no handler allocates or maps. Phase 6 and phase 8 move
-//! things across it, and each move is a decision rather than an accident.
+//! **Every lock in this kernel is an [`IrqSpinLock`].** Phase 5 drew a narrower
+//! line -- a lock a *handler* can take must be interrupt-safe -- and phase 6
+//! rubbed it out, because preemption widened what a handler can reach. The
+//! timer handler does not take the heap lock, but it switches to a task that
+//! does, which is the same thing with an extra step.
+//!
+//! What the rule buys is one invariant, stated once:
+//!
+//! > A lock is held ⇒ `IF` is clear ⇒ the holder cannot be preempted ⇒ no lock
+//! > is ever held across a context switch.
+//!
+//! The failure it forecloses is not subtle but it is silent. A task preempted
+//! while holding a plain lock leaves the next task spinning on it; on one CPU
+//! with round-robin that eventually resolves, so it presents as the machine
+//! being mysteriously slow rather than as anything breaking. Add a second CPU,
+//! or a scheduler that is not strictly round-robin, and it stops resolving.
+//!
+//! The cost is real and worth naming: a lock held is a window in which nothing
+//! else runs. Every critical section in the tree is short except the console's,
+//! which spans a framebuffer scroll -- and that one was already this way, and
+//! is why `uptime()` reads the timestamp counter rather than counting ticks.
+//!
+//! [`SpinLock`] stays, because [`IrqSpinLock`] is built out of it. Nothing else
+//! should use it directly.
 
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;

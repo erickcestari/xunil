@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use crate::machine::Machine;
 use crate::memory::VirtAddr;
 use crate::memory::addr::PhysAddr;
-use crate::sync::SpinLock;
+use crate::sync::IrqSpinLock;
 
 /// A table's four-character signature, kept as bytes so it can be compared and
 /// printed without pretending it is UTF-8.
@@ -141,7 +141,7 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
 /// What `init` found, for everything downstream. Read many times, written once,
 /// and never from an interrupt handler -- the tick needs the APIC's address,
 /// not this.
-static TABLES: SpinLock<Option<Tables>> = SpinLock::new(None);
+static TABLES: IrqSpinLock<Option<Tables>> = IrqSpinLock::new(None);
 
 /// Parse the tables and keep them.
 ///

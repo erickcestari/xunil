@@ -17,19 +17,19 @@ use xnuil_boot_info::{BootInfo, MemoryKind, MemoryRegion};
 pub use addr::{Frame, Page, VirtAddr};
 pub use frame::Stats;
 
-use crate::sync::SpinLock;
+use crate::sync::IrqSpinLock;
 use frame::BitmapAllocator;
 use paging::{AddressSpace, MapError, Translation};
 use table::{Caching, Flags};
 
-static ALLOCATOR: SpinLock<Option<BitmapAllocator>> = SpinLock::new(None);
+static ALLOCATOR: IrqSpinLock<Option<BitmapAllocator>> = IrqSpinLock::new(None);
 
 /// The address space the kernel built for itself, published by `paging::init`
 /// once the CPU is actually on it.
 ///
 /// Locked after `ALLOCATOR` is *not* an option: see the lock-order note in
 /// `paging`. Mapping allocates, so this lock is taken first and always.
-static KERNEL_SPACE: SpinLock<Option<AddressSpace>> = SpinLock::new(None);
+static KERNEL_SPACE: IrqSpinLock<Option<AddressSpace>> = IrqSpinLock::new(None);
 
 /// Build the frame allocator from the bootloader's memory map.
 ///

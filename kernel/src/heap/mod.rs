@@ -18,14 +18,14 @@ use free_list::FreeList;
 use crate::layout;
 use crate::memory::table::{Caching, Flags};
 use crate::memory::{self, Page};
-use crate::sync::SpinLock;
+use crate::sync::IrqSpinLock;
 
 /// The `GlobalAlloc` shim. All it does is hold the lock; the policy is in the
 /// allocator behind it.
-pub struct Heap(SpinLock<FreeList>);
+pub struct Heap(IrqSpinLock<FreeList>);
 
 #[global_allocator]
-static KERNEL_HEAP: Heap = Heap(SpinLock::new(FreeList::new()));
+static KERNEL_HEAP: Heap = Heap(IrqSpinLock::new(FreeList::new()));
 
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
