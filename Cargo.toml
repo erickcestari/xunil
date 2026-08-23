@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["boot", "boot_info", "kernel"]
+# `boot` is built for x86_64-unknown-uefi and `kernel` for x86_64-unknown-none,
+# but .cargo/config.toml can only name one default target. Leaving the
+# bootloader out of the default set stops a bare `cargo build` from linking it
+# with the kernel's ELF linker script and calling the result a success. The
+# justfile builds it explicitly with the right target.
+default-members = ["boot_info", "kernel"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Both binaries are booted directly, so `release` is what we run and debug.
+# Keep DWARF in it: gdb needs symbols and there is nothing to strip them for.
+[profile.release]
+panic = "abort"
+debug = true
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = true
+
+[profile.dev]
+panic = "abort"

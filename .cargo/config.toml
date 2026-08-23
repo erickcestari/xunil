@@ -1,0 +1,16 @@
+# Default to the kernel target so `cargo check` and rust-analyzer do the useful
+# thing. The justfile passes `--target x86_64-unknown-uefi` explicitly for the
+# bootloader, which is why these rustflags are scoped to the kernel target only:
+# an ELF linker script must never reach the PE/COFF link.
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+rustflags = [
+  # x86_64-unknown-none defaults to PIE; Limine-less direct handoff wants ET_EXEC.
+  "-C", "relocation-model=static",
+  # Phase 1's panic handler walks the frame pointer chain.
+  "-C", "force-frame-pointers=yes",
+  "-C", "link-arg=-Tkernel/linker.ld",
+  "-C", "link-arg=-znoexecstack",
+]

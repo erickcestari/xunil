@@ -1,0 +1,12 @@
+[package]
+name = "xnuil-boot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "xnuil-boot"
+path = "src/main.rs"
+
+[dependencies]
+xnuil-boot-info = { path = "../boot_info" }
