@@ -30,6 +30,7 @@ mod report;
 #[macro_use]
 mod selftest;
 mod sync;
+mod time;
 
 use xnuil_boot_info::BootInfo;
 
@@ -125,9 +126,15 @@ fn run(machine: Machine) -> ! {
         println!("  apic: not usable ({error:?}); the pit fallback will be used");
     }
 
+    // Measures both clocks against one PIT window and starts whichever timer it
+    // ended up with. Still nothing delivered: `IF` is clear until below.
+    let timer = unsafe { time::init() };
+
     // The test build wants this context too -- a failing fault test is much
     // easier to read next to cr3 and the memory totals -- just without the
     // forty-line region dump.
+    // Before the `sti`, so that everything measured above survives on the wire
+    // even if turning interrupts on is what kills the machine.
     report::boot(
         &machine,
         reclaimed,
@@ -135,6 +142,16 @@ fn run(machine: Machine) -> ! {
         back_buffer,
         !cfg!(feature = "selftest"),
     );
+
+    // Four phases after `enable_interrupts` was deleted for having no safe
+    // caller. Everything below this line runs on a live machine, which is the
+    // point: the tests are the regression test for this phase.
+    if timer != time::Source::None {
+        unsafe { cpu::enable_interrupts() };
+        report::clock_round_trip();
+    } else {
+        println!("xnuil: no usable timer; leaving interrupts off");
+    }
 
     #[cfg(feature = "selftest")]
     selftest::run(&machine);

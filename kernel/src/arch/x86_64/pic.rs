@@ -94,6 +94,47 @@ pub unsafe fn mask_all() {
     }
 }
 
+/// Non-specific end of interrupt: retires the highest in-service bit.
+const EOI: u8 = 0x20;
+
+/// Let one line through, leaving every other mask alone.
+///
+/// Not "clear the mask": COM1 sits on IRQ4 and the serial driver deliberately
+/// leaves the UART's own interrupts off rather than handling them, so opening
+/// every line would deliver something nothing is waiting for.
+///
+/// # Safety
+/// Only once `MASTER_BASE + irq` is a vector something handles.
+pub unsafe fn unmask(irq: u8) {
+    unsafe {
+        if irq < 8 {
+            MASTER_DATA.write(MASTER_DATA.read() & !(1 << irq));
+        } else {
+            SLAVE_DATA.write(SLAVE_DATA.read() & !(1 << (irq - 8)));
+            // The slave reaches the CPU through the master's line 2, so it has
+            // to be open too.
+            MASTER_DATA.write(MASTER_DATA.read() & !(1 << 2));
+        }
+    }
+}
+
+/// Acknowledge an interrupt from `irq`.
+///
+/// A line on the slave needs both chips told: the slave retires its own bit and
+/// the master retires the cascade line's. Telling only the master leaves the
+/// slave believing it is still in service, and it never raises another.
+///
+/// # Safety
+/// Only from a handler for something the 8259 actually delivered.
+pub unsafe fn end_of_interrupt(irq: u8) {
+    unsafe {
+        if irq >= 8 {
+            SLAVE_COMMAND.write(EOI);
+        }
+        MASTER_COMMAND.write(EOI);
+    }
+}
+
 /// Read back what each chip is masking, as `(master, slave)`.
 pub fn masks() -> (u8, u8) {
     unsafe { (MASTER_DATA.read(), SLAVE_DATA.read()) }

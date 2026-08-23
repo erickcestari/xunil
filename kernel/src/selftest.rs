@@ -16,6 +16,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use xnuil_boot_info::MemoryKind;
 
+use crate::acpi;
+use crate::arch::x86_64::{apic, cpu, pic};
 use crate::arch::x86_64::{gdt, qemu, trap};
 use crate::console::{self, framebuffer::Color};
 use crate::layout;
@@ -24,6 +26,7 @@ use crate::memory::addr::PhysAddr;
 use crate::memory::paging::AddressSpace;
 use crate::memory::table::{Caching, Flags, PageSize};
 use crate::memory::{self, Frame, Page, VirtAddr};
+use crate::time;
 use crate::{print, println};
 
 static PASSED: AtomicU32 = AtomicU32::new(0);
@@ -966,6 +969,183 @@ fn test_unmapping_frees_the_page_tables() -> bool {
     true
 }
 
+/// Interrupts are on. Four phases of them not being is the point.
+fn test_interrupts_are_enabled() -> bool {
+    if !cpu::interrupts_enabled() {
+        println!("       rflags {:#x}", cpu::read_rflags());
+        return false;
+    }
+    true
+}
+
+/// An interrupt-safe lock puts back the flag it found, rather than setting it.
+///
+/// The second half is the one worth having. A guard that ends with an
+/// unconditional `sti` passes the first check and fails this one, and the bug
+/// it represents -- interrupts coming back on inside an outer critical section
+/// -- only bites when two of these nest.
+fn test_irq_lock_restores_the_flag() -> bool {
+    // Taken with interrupts on: off inside, on again after.
+    let outside = cpu::interrupts_enabled();
+    let inside = {
+        let _guard = console::CONSOLE.lock();
+        cpu::interrupts_enabled()
+    };
+    let after = cpu::interrupts_enabled();
+
+    // And taken with interrupts already off: still off afterwards.
+    cpu::disable_interrupts();
+    let nested_inside = {
+        let _guard = console::CONSOLE.lock();
+        cpu::interrupts_enabled()
+    };
+    let nested_after = cpu::interrupts_enabled();
+    unsafe { cpu::enable_interrupts() };
+
+    let ok = outside && !inside && after && !nested_inside && !nested_after;
+    if !ok {
+        println!(
+            "       on={outside} in={inside} after={after} off_in={nested_inside} off_after={nested_after}"
+        );
+    }
+    ok
+}
+
+/// Every table reachable from the RSDP still checksums.
+///
+/// Re-walked rather than trusting the parse at boot, so the case fails if the
+/// walk is pointed anywhere wrong -- which is the failure that actually
+/// happens, a pointer leading somewhere that was never a table.
+///
+/// A missing MADT is not a failure: `just test-pit` boots QEMU with its ACPI
+/// tables switched off precisely to produce that, and the kernel is supposed to
+/// fall back rather than complain. What *would* be a failure is running on the
+/// local APIC without one, since the address could then only have been guessed.
+fn test_the_acpi_tables_checksum(machine: &Machine) -> bool {
+    let tables = match unsafe { acpi::parse(machine) } {
+        Ok(tables) => tables,
+        Err(error) => {
+            println!("       {error:?}");
+            return false;
+        }
+    };
+
+    if tables.madt.is_none() && time::source() == time::Source::Apic {
+        println!("       running on the apic timer with no madt to have found it in");
+        return false;
+    }
+    true
+}
+
+/// The local APIC is software-enabled and reporting nothing wrong.
+fn test_the_local_apic_is_healthy() -> bool {
+    if time::source() != time::Source::Apic {
+        // The fallback path does not use it; nothing to check.
+        return true;
+    }
+    if !apic::is_enabled() {
+        println!("       the apic is the timer source but reports itself disabled");
+        return false;
+    }
+    // Nothing should still be in service once the machine is idle. A bit stuck
+    // here is a missed end-of-interrupt, which otherwise shows up only as one
+    // class of interrupt quietly never arriving again.
+    let in_service = apic::in_service();
+    let errors = apic::errors();
+    if in_service != 0 || errors != 0 {
+        println!("       in service {in_service}, error status {errors:#010x}");
+        return false;
+    }
+    true
+}
+
+/// The 8259s are masked shut on the APIC path, and open on exactly IRQ0 on the
+/// fallback.
+fn test_the_pic_is_where_it_should_be() -> bool {
+    let (master, slave) = pic::masks();
+    let want_master = match time::source() {
+        time::Source::Pit => 0xfe,
+        _ => 0xff,
+    };
+    if master != want_master || slave != 0xff {
+        println!("       masks {master:#04x}/{slave:#04x}, wanted {want_master:#04x}/0xff");
+        return false;
+    }
+    true
+}
+
+/// Interrupts are actually being delivered.
+///
+/// Nothing else here proves that. Every other case would pass just as happily
+/// on a machine where the timer was programmed and never fired.
+fn test_the_tick_advances() -> bool {
+    let before = time::ticks();
+    // Bounded: a timer that is not running must fail rather than hang, because
+    // a hang is reported as "the kernel never reported" and says nothing.
+    let deadline = cpu::rdtsc() + 20_000_000_000;
+    while time::ticks() == before {
+        if cpu::rdtsc() > deadline {
+            println!("       stuck at {before} ticks; the timer is not firing");
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// The clock only goes forwards.
+fn test_uptime_is_monotonic() -> bool {
+    let mut last = time::uptime();
+    for _ in 0..10_000 {
+        let now = time::uptime();
+        if now < last {
+            println!("       {last:?} then {now:?}");
+            return false;
+        }
+        last = now;
+    }
+    last > core::time::Duration::ZERO
+}
+
+/// `sleep` waits at least as long as it was asked to.
+///
+/// At least, and nothing about a ceiling. The guarantee is a floor, and under
+/// emulation on a loaded host the upper bound is whatever the host felt like --
+/// a test that asserted one would fail for reasons that have nothing to do with
+/// this kernel.
+fn test_sleep_waits() -> bool {
+    const WANTED: core::time::Duration = core::time::Duration::from_millis(50);
+
+    let ticks_before = time::ticks();
+    let before = time::uptime();
+    time::sleep(WANTED);
+    let slept = time::uptime() - before;
+    let ticked = time::ticks() - ticks_before;
+
+    if slept < WANTED {
+        println!("       asked for {WANTED:?}, waited {slept:?}");
+        return false;
+    }
+    // And the tick kept running underneath it, which is what `hlt` depends on.
+    if ticked == 0 {
+        println!("       slept {slept:?} without a single tick");
+        return false;
+    }
+    true
+}
+
+/// Nothing arrived that nobody asked for.
+fn test_no_stray_interrupts() -> bool {
+    let spurious = trap::SPURIOUS.load(Ordering::Relaxed);
+    let errors = trap::APIC_ERRORS.load(Ordering::Relaxed);
+    let unexpected = trap::UNEXPECTED.load(Ordering::Relaxed);
+    if spurious != 0 || errors != 0 || unexpected != 0 {
+        println!("       spurious {spurious}, apic errors {errors}, unexpected {unexpected}");
+        return false;
+    }
+    true
+}
+
 /// The RAM copy of the screen still matches the screen.
 ///
 /// Two halves, and the order matters. Scrolling first puts the two into
@@ -1163,6 +1343,34 @@ pub fn run(machine: &Machine) -> ! {
         "frames: the handoff came back",
         test_the_handoff_came_back(machine),
     );
+    record("interrupts: IF is set", test_interrupts_are_enabled());
+    record(
+        "sync: an irq lock restores the flag it found",
+        test_irq_lock_restores_the_flag(),
+    );
+    record(
+        "acpi: the tables checksum",
+        test_the_acpi_tables_checksum(machine),
+    );
+    record(
+        "apic: the local apic is enabled and quiet",
+        test_the_local_apic_is_healthy(),
+    );
+    record(
+        "pic: the legacy controller is where it should be",
+        test_the_pic_is_where_it_should_be(),
+    );
+    record("timer: the tick advances", test_the_tick_advances());
+    record("timer: uptime is monotonic", test_uptime_is_monotonic());
+    record(
+        "timer: sleep waits at least as long as asked",
+        test_sleep_waits(),
+    );
+    record(
+        "interrupts: nothing stray arrived",
+        test_no_stray_interrupts(),
+    );
+
     record(
         "console: the back buffer matches the screen",
         test_the_back_buffer_matches_the_screen(),

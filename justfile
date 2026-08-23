@@ -16,8 +16,8 @@ boot_efi      := "target/" + boot_target + "/release/xnuil-boot.efi"
 
 # The ESP is handed to QEMU as a directory. Its vvfat driver presents it to the
 # firmware as a FAT volume, which is why no mkfs.fat is needed to iterate.
-qemu_base := "qemu-system-x86_64" \
-    + " -machine q35" \
+# Everything except the machine model, which `test-pit` varies.
+qemu_flags := "" \
     + " -net none" \
     + " -no-reboot" \
     + " -drive if=pflash,unit=0,format=raw,readonly=on,file=" + ovmf_code \
@@ -25,6 +25,14 @@ qemu_base := "qemu-system-x86_64" \
     + " -drive format=raw,file=fat:rw:build/esp" \
     + " -device isa-debug-exit,iobase=0xf4,iosize=0x04" \
     + " -serial stdio"
+
+qemu_base := "qemu-system-x86_64 -machine q35" + qemu_flags
+
+# QEMU with its ACPI tables switched off. OVMF still boots and still publishes
+# an RSDP, but there is no MADT behind it -- so the kernel finds no local APIC
+# description and takes the 8259 + 8254 path. The real fallback, in the same
+# binary, rather than a compile-time arm that would rot untested.
+qemu_pit := "qemu-system-x86_64 -machine q35,acpi=off" + qemu_flags + " -display none"
 
 # Interactive runs keep -no-shutdown so a triple fault leaves the machine
 # stopped for inspection instead of vanishing into a reset.
@@ -94,6 +102,27 @@ test mem="512M": boot
     status=$?
     case $status in
       33) echo "PASS"; exit 0 ;;
+      35) echo "FAIL: a test reported failure"; exit 1 ;;
+      124) echo "FAIL: timed out, the kernel never reported"; exit 1 ;;
+      *)  echo "FAIL: qemu exited $status"; exit 1 ;;
+    esac
+
+# The same suite, driven onto the PIT fallback. Both have to pass: a green
+# `just test` with a broken fallback is exactly what the fallback exists to
+# prevent, and it is the path a machine in the field takes when the APIC is the
+# thing that is wrong.
+test-pit mem="512M": boot
+    #!/usr/bin/env bash
+    set -uo pipefail
+    cargo build -p xnuil --release --features selftest
+    mkdir -p build/esp/EFI/BOOT build/esp/xnuil
+    cp {{boot_efi}}   build/esp/EFI/BOOT/BOOTX64.EFI
+    cp {{kernel_elf}} build/esp/xnuil/kernel.elf
+    test -f build/OVMF_VARS.fd || cp {{ovmf_vars}} build/OVMF_VARS.fd
+    timeout 120 {{qemu_pit}} -m {{mem}} < /dev/null
+    status=$?
+    case $status in
+      33) echo "PASS (pit fallback)"; exit 0 ;;
       35) echo "FAIL: a test reported failure"; exit 1 ;;
       124) echo "FAIL: timed out, the kernel never reported"; exit 1 ;;
       *)  echo "FAIL: qemu exited $status"; exit 1 ;;

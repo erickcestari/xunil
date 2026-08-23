@@ -20,6 +20,7 @@ use crate::layout;
 use crate::machine::Machine;
 use crate::memory::table::{Caching, Flags};
 use crate::memory::{self, Frame, Page, VirtAddr};
+use crate::time;
 use crate::{print, println};
 
 /// Print everything known about the machine and the handoff.
@@ -43,6 +44,7 @@ pub fn boot(
     report_paging(machine);
     report_heap();
     report_acpi();
+    report_time();
     report_tables();
 }
 
@@ -217,6 +219,46 @@ fn report_acpi() {
     }
 }
 
+/// The clock, and how it was arrived at.
+///
+/// Prints both the tick count and the wall clock deliberately. They measure
+/// different things and the gap between them is the diagnosis for a missed
+/// end-of-interrupt: uptime keeps advancing while ticks stop.
+fn report_time() {
+    let (apic_hz, tsc_hz) = time::frequencies();
+    println!();
+    println!("time");
+    println!("  source        {}", time::source().name());
+    if apic_hz != 0 {
+        println!(
+            "  apic timer    {} Hz (bus clock, measured against the pit)",
+            apic_hz
+        );
+    }
+    println!("  tsc           {} Hz", tsc_hz);
+    println!("  tick          {} Hz, {} so far", time::HZ, time::ticks());
+    println!("  uptime        {:?}", time::uptime());
+}
+
+/// Sleep briefly and say what happened.
+///
+/// The same idiom as the frame round trip and the `int3`: a boot that prints a
+/// clock should have proved the clock rather than described it. Called after
+/// interrupts are on, because before them there is nothing to prove.
+pub fn clock_round_trip() {
+    const NAP: core::time::Duration = core::time::Duration::from_millis(20);
+
+    let before = time::uptime();
+    let ticks_before = time::ticks();
+    time::sleep(NAP);
+
+    println!(
+        "  round trip    slept {:?} for a requested {NAP:?}, {} ticks",
+        time::uptime() - before,
+        time::ticks() - ticks_before,
+    );
+}
+
 fn report_tables() {
     println!();
     println!("descriptor tables");
@@ -238,6 +280,13 @@ fn report_tables() {
     } else {
         println!("  local apic    not in use");
     }
+
+    println!(
+        "  spurious {}   apic errors {}   unexpected {}",
+        trap::SPURIOUS.load(Ordering::Relaxed),
+        trap::APIC_ERRORS.load(Ordering::Relaxed),
+        trap::UNEXPECTED.load(Ordering::Relaxed),
+    );
 
     let (master, slave) = crate::arch::x86_64::pic::masks();
     println!(

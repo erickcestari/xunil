@@ -55,6 +55,8 @@ const LVT_LINT0: usize = 0x350;
 const LVT_LINT1: usize = 0x360;
 const LVT_ERROR: usize = 0x370;
 const TIMER_INITIAL_COUNT: usize = 0x380;
+const TIMER_CURRENT_COUNT: usize = 0x390;
+const TIMER_DIVIDE: usize = 0x3e0;
 
 /// Bit 16 of an LVT entry: masked.
 pub const LVT_MASKED: u32 = 1 << 16;
@@ -69,6 +71,17 @@ const SPURIOUS_ENABLE: u32 = 1 << 8;
 /// ask for 0x20 there and you are given 0x2f. Choosing a vector whose low
 /// nibble is already `f` means the question never comes up.
 pub const SPURIOUS_VECTOR: u8 = 0xff;
+/// Bit 17 of the timer LVT: periodic rather than one-shot.
+const TIMER_PERIODIC: u32 = 1 << 17;
+
+/// Where the timer lands. The first vector past the architectural exceptions.
+pub const TIMER_VECTOR: u8 = 0x20;
+
+/// Divide the bus clock by 16. The encoding is not a plain logarithm: the
+/// meaningful bits are 3, 1 and 0, with bit 2 reserved in the middle.
+const DIVIDE_BY_16: u32 = 0x3;
+pub const DIVISOR: u32 = 16;
+
 /// Where the APIC reports its own errors.
 pub const ERROR_VECTOR: u8 = 0xfe;
 /// The mapped address of the register window, or 0 before `init`.
@@ -245,5 +258,38 @@ pub fn errors() -> u32 {
     unsafe {
         write(ERROR_STATUS, 0);
         read(ERROR_STATUS)
+    }
+}
+
+/// Start counting down from the largest value the timer takes, masked, so a
+/// caller can measure how fast it runs.
+///
+/// # Safety
+/// The APIC must be up.
+pub unsafe fn start_measuring() {
+    unsafe {
+        // Divide configuration before the count. The other order latches a
+        // count against whatever divisor was there before.
+        write(TIMER_DIVIDE, DIVIDE_BY_16);
+        write(LVT_TIMER, LVT_MASKED);
+        write(TIMER_INITIAL_COUNT, u32::MAX);
+    }
+}
+
+/// How far it has counted since [`start_measuring`].
+pub fn measured() -> u32 {
+    u32::MAX - unsafe { read(TIMER_CURRENT_COUNT) }
+}
+
+/// Deliver [`TIMER_VECTOR`] every `count` ticks of the divided bus clock.
+///
+/// # Safety
+/// The APIC must be up and that vector must be handled -- including its
+/// end-of-interrupt, without which exactly one interrupt is ever delivered.
+pub unsafe fn start_periodic(count: u32) {
+    unsafe {
+        write(TIMER_DIVIDE, DIVIDE_BY_16);
+        write(LVT_TIMER, TIMER_PERIODIC | TIMER_VECTOR as u32);
+        write(TIMER_INITIAL_COUNT, count);
     }
 }

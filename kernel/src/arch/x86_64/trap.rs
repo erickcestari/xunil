@@ -35,6 +35,19 @@ static REPORTING: AtomicBool = AtomicBool::new(false);
 
 pub static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 
+/// Spurious interrupts the APIC has delivered. Should stay zero.
+pub static SPURIOUS: AtomicU64 = AtomicU64::new(0);
+/// Errors the APIC has reported through its error vector.
+pub static APIC_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// Interrupts arriving on a vector nothing claims.
+pub static UNEXPECTED: AtomicU64 = AtomicU64::new(0);
+
+/// One bit per vector, so an unclaimed vector is described once rather than
+/// every time it arrives.
+#[allow(clippy::declare_interior_mutable_const)]
+const NOT_YET: AtomicBool = AtomicBool::new(false);
+static REPORTED_UNEXPECTED: [AtomicBool; 256] = [NOT_YET; 256];
+
 /// The vectors on which the CPU pushes an error code.
 const fn pushes_error_code(vector: u64) -> bool {
     matches!(vector, 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30)
@@ -182,9 +195,39 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
         }
         DOUBLE_FAULT => double_fault(frame),
         vector if vector < 32 => fatal(frame),
-        vector => {
-            println!("xnuil: unexpected interrupt {vector}, ignoring");
+
+        vector if vector == super::apic::TIMER_VECTOR as usize => unsafe { crate::time::on_tick() },
+
+        // A spurious interrupt sets no in-service bit and raises no priority,
+        // so it must *not* be acknowledged: an end-of-interrupt here would
+        // retire whatever real interrupt is in service instead.
+        vector if vector == super::apic::SPURIOUS_VECTOR as usize => {
+            SPURIOUS.fetch_add(1, Ordering::Relaxed);
         }
+
+        vector if vector == super::apic::ERROR_VECTOR as usize => {
+            APIC_ERRORS.fetch_add(1, Ordering::Relaxed);
+            unsafe { super::apic::end_of_interrupt() };
+        }
+
+        vector => unexpected(vector),
+    }
+}
+
+/// A vector nothing asked for.
+///
+/// Counted rather than printed every time. At 1 kHz a mistake that routes the
+/// timer here would print a thousand lines a second, each one scrolling the
+/// console with `IF` clear, and the machine would make no forward progress at
+/// all -- a livelock that reads as "the tests hung" rather than as a wrong
+/// vector. So it says so once and counts thereafter.
+///
+/// Deliberately no end-of-interrupt. Nothing here knows what delivered this,
+/// and acknowledging the wrong controller is worse than acknowledging nothing.
+fn unexpected(vector: usize) {
+    UNEXPECTED.fetch_add(1, Ordering::Relaxed);
+    if !REPORTED_UNEXPECTED[vector].swap(true, Ordering::Relaxed) {
+        println!("xnuil: unexpected interrupt {vector}, ignoring (silenced)");
     }
 }
 
