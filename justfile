@@ -179,6 +179,7 @@ fmt:
 
 lint:
     cargo clippy --release -p xnuil -- -D warnings
+    cargo clippy --release -p xnuil --features selftest -- -D warnings
     cargo clippy --release -p xnuil-elf -- -D warnings
     RUSTFLAGS="{{user_rustflags}}" cargo clippy --release -p xnuil-init --target {{kernel_target}} -- -D warnings
     cargo clippy --release -p xnuil-boot --target {{boot_target}} -- -D warnings

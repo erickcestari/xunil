@@ -161,6 +161,145 @@ impl AddressSpace {
         Ok(Self { root, tables: 1 })
     }
 
+    /// A tree for a process: empty below, the kernel's above.
+    ///
+    /// The upper half is copied by *entry*, not by tree. All 256 slots point at
+    /// the same PDPTs the kernel is using, so a mapping the kernel makes later
+    /// appears in every process at once -- which is not an optimisation, it is
+    /// the only version that is correct. A deep copy would fork the kernel's
+    /// address space per process and the next `heap` growth would be visible in
+    /// one of them.
+    ///
+    /// Sound because of two promises made earlier. Phase 6's, that a PML4 entry
+    /// in the kernel's half is never *removed* -- a removal would leave every
+    /// process pointing at a freed table. And `populate_kernel_half`'s, that
+    /// one is never *added* either, so this snapshot cannot go stale.
+    pub fn for_process() -> Result<Self, MapError> {
+        let space = Self::new()?;
+        let kernel = table(super::kernel_root_uncontended());
+        let target = table(space.root);
+        for slot in crate::layout::KERNEL_PML4_START..ENTRIES {
+            target.set(slot, kernel.get(slot));
+        }
+        Ok(space)
+    }
+
+    /// Whether ring 3 could reach `addr` through this tree.
+    ///
+    /// Exactly what the CPU computes: the AND of `USER` across every level,
+    /// false if any level is absent. Both directions are worth asserting and
+    /// they are not the same assertion. That a user page answers `true` is the
+    /// program working, which it would tell you by faulting. That a kernel page
+    /// answers `false` is the security property, and nothing else reports it --
+    /// a `USER` bit on an intermediate over the kernel's heap is invisible from
+    /// the leaf, and `translate` reports the leaf.
+    pub fn reachable_from_ring3(&self, addr: VirtAddr) -> bool {
+        let mut frame = self.root;
+        for level in [Level::Pml4, Level::Pdpt, Level::Pd] {
+            let entry = table(frame).get(match level {
+                Level::Pml4 => addr.pml4_index(),
+                Level::Pdpt => addr.pdpt_index(),
+                _ => addr.pd_index(),
+            });
+            if !entry.is_present() || !entry.is_user() {
+                return false;
+            }
+            if entry.is_huge(level) {
+                return true;
+            }
+            frame = entry.frame();
+        }
+        let leaf = table(frame).get(addr.pt_index());
+        leaf.is_present() && leaf.is_user()
+    }
+
+    /// Intermediate entries in the kernel's half that carry `USER`. Should be 0.
+    ///
+    /// Not the same question as [`reachable_from_ring3`](Self::reachable_from_ring3),
+    /// and the difference is why this exists. That one asks what the *CPU*
+    /// computes, which is the AND over the whole walk including the leaf -- so
+    /// a kernel leaf without `USER` answers "unreachable" no matter how
+    /// permissive everything above it is, and a walk full of stray `USER` bits
+    /// is invisible to it.
+    ///
+    /// Which makes the stray bits sound harmless, and they are not. They are
+    /// the difference between one mistake and two: with the intermediates
+    /// clean, a leaf accidentally mapped `USER` in the kernel's half is still
+    /// unreachable. With them dirty, that single slip is a hole. This counts
+    /// the layer that has no other symptom.
+    pub fn user_intermediates_in_kernel_half(&self) -> usize {
+        let mut found = 0;
+        for slot in crate::layout::KERNEL_PML4_START..ENTRIES {
+            let pml4e = table(self.root).get(slot);
+            if !pml4e.is_present() {
+                continue;
+            }
+            found += pml4e.is_user() as usize;
+
+            for pdpt_index in 0..ENTRIES {
+                let pdpte = table(pml4e.frame()).get(pdpt_index);
+                if !pdpte.is_present() {
+                    continue;
+                }
+                found += pdpte.is_user() as usize;
+                if pdpte.is_huge(Level::Pdpt) {
+                    continue;
+                }
+
+                for pd_index in 0..ENTRIES {
+                    let pde = table(pdpte.frame()).get(pd_index);
+                    if pde.is_present() && !pde.is_huge(Level::Pd) {
+                        found += pde.is_user() as usize;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether this tree's kernel half is bit-identical to `other`'s.
+    ///
+    /// The whole check, and it is a stronger one than phase 3's pre-flight
+    /// managed against the firmware's tables. There, the two trees were built
+    /// by different code and could only be compared by walking addresses and
+    /// asking whether each resolved the same way -- which covers the addresses
+    /// you thought to ask about. Here the upper halves are meant to be the same
+    /// 256 words, so comparing them says so exhaustively, in 256 loads.
+    pub fn kernel_half_matches(&self, other: &Self) -> bool {
+        let mine = table(self.root);
+        let theirs = table(other.root);
+        (crate::layout::KERNEL_PML4_START..ENTRIES).all(|slot| mine.get(slot) == theirs.get(slot))
+    }
+
+    /// Give every kernel PML4 slot a PDPT, whether anything uses it or not.
+    ///
+    /// So that [`for_process`](Self::for_process) can be a snapshot rather than
+    /// a subscription. A slot that is empty when a process is created and
+    /// filled afterwards would be filled only in the kernel's own tree; every
+    /// process created before would have a hole where the kernel expected a
+    /// mapping, and the fault would name an address that is plainly mapped when
+    /// you go and look. Once every slot is present, a later mapping lands in a
+    /// PDPT the processes already share, and the question does not arise.
+    ///
+    /// The cost is 256 frames, 1 MiB, against a structural guarantee. Cheaper
+    /// alternatives exist -- resync on fault, or a generation counter -- and
+    /// both trade a megabyte for a mechanism that has to be right.
+    ///
+    /// # Safety
+    /// Call once, on a tree that is not yet live.
+    unsafe fn populate_kernel_half(&mut self) -> Result<(), MapError> {
+        let root = table(self.root);
+        for slot in crate::layout::KERNEL_PML4_START..ENTRIES {
+            if root.get(slot).is_present() {
+                continue;
+            }
+            let frame = super::alloc().ok_or(MapError::OutOfMemory)?;
+            root.set(slot, Entry::table(frame, false));
+            self.tables += 1;
+        }
+        Ok(())
+    }
+
     /// Adopt whatever `cr3` currently points at.
     ///
     /// # Safety
@@ -611,6 +750,24 @@ fn table(frame: Frame) -> &'static PageTable {
     unsafe { PageTable::at(frame) }
 }
 
+/// Put `root` in `cr3`, unless it is already there.
+///
+/// The comparison is not a micro-optimisation. Writing `cr3` flushes every
+/// non-global TLB entry, and this runs on every context switch -- so between two
+/// kernel tasks, an unconditional write would throw away the whole translation
+/// cache for the kernel's own text and heap several hundred times a second, to
+/// install the value that was already in the register.
+///
+/// # Safety
+/// `root` must be a well-formed PML4 whose upper half is the kernel's, or the
+/// instruction after this one is unmapped.
+pub unsafe fn activate_root(root: Frame) {
+    // cr3 carries flags in its low bits, so compare frames rather than words.
+    if Frame::containing(PhysAddr::new(cpu::read_cr3())) != root {
+        unsafe { cpu::write_cr3(root.start().as_u64()) };
+    }
+}
+
 fn leaf_translation(entry: Entry, addr: VirtAddr, size: PageSize) -> Translation {
     let offset = addr.as_u64() & (size.bytes() - 1);
     Translation {
@@ -953,10 +1110,17 @@ fn preflight(new: &AddressSpace, live: &AddressSpace, boot_info: &BootInfo) -> b
 /// phase 2 made for the allocator, one level up.
 pub unsafe fn init(boot_info: &BootInfo) {
     let live = unsafe { AddressSpace::active() };
-    let space = match build_kernel(boot_info, &live) {
+    let mut space = match build_kernel(boot_info, &live) {
         Ok(space) => space,
         Err(error) => panic!("could not build the kernel address space: {error:?}"),
     };
+
+    // After the build and before the pre-flight, so the check runs against the
+    // tree that will actually be activated. Adds no mapping -- only tables --
+    // so nothing the pre-flight looks for can change.
+    if let Err(error) = unsafe { space.populate_kernel_half() } {
+        panic!("could not fill in the kernel's pml4 slots: {error:?}");
+    }
 
     if !preflight(&space, &live, boot_info) {
         panic!("the kernel address space is missing something it cannot lose");

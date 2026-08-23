@@ -26,6 +26,7 @@ use crate::memory::addr::PhysAddr;
 use crate::memory::paging::AddressSpace;
 use crate::memory::table::{Caching, Flags, PageSize};
 use crate::memory::{self, Frame, Page, VirtAddr};
+use crate::process::Process;
 use crate::sched;
 use crate::task;
 use crate::time;
@@ -398,6 +399,94 @@ fn test_reservations_hold(machine: &Machine) -> bool {
 /// the switch shows up here rather than three phases later.
 fn space() -> AddressSpace {
     unsafe { AddressSpace::active() }
+}
+
+/// A process tree is empty below and the kernel's above.
+///
+/// Both halves matter and they fail differently. A missing kernel half is a
+/// triple fault on the first `mov cr3` -- the next instruction is unmapped, and
+/// there is nothing left to report it with. A *non*-empty lower half is the
+/// quiet one: whatever was in those slots is now reachable from a program that
+/// did not put it there.
+///
+/// Compared bitwise rather than by walking addresses, which is available here
+/// and was not in phase 3: the two upper halves are meant to be the same 256
+/// words, so saying so exhaustively costs 256 loads.
+fn test_process_space_shares_the_kernel_half() -> bool {
+    let kernel = space();
+    let Ok(process) = AddressSpace::for_process() else {
+        return false;
+    };
+
+    let shares = process.kernel_half_matches(&kernel);
+    // Nothing is loaded into it yet, so nothing below the halfway line should
+    // answer -- including the address the program is about to be based at.
+    let empty = ![0, 0x400000, 0x0000_7fff_ffff_0000]
+        .iter()
+        .any(|&addr| process.reachable_from_ring3(VirtAddr::new(addr)));
+
+    // `for_process` allocates exactly one frame: `populate_kernel_half` gave
+    // the kernel every upper slot at boot, so the copy creates no tables of its
+    // own. Freeing the root is therefore the complete teardown, which the
+    // frame-accounting tests would notice if it were not.
+    memory::free(process.root());
+    shares && empty
+}
+
+/// The loaded program is reachable from ring 3 and the kernel is not.
+///
+/// Two claims with opposite failure modes, which is why they are checked
+/// together. The first is the program working, and it would announce itself by
+/// faulting on its first instruction. The second is the security property, and
+/// it announces nothing at all: a `USER` bit on an intermediate over the
+/// kernel's heap does not fault, does not corrupt anything, and does not print.
+///
+/// Walked at every level rather than read off the leaf, because `USER` is an
+/// AND across the walk -- `translate` reports the leaf, and the leaf is exactly
+/// where a missing or a stray intermediate bit is invisible.
+fn test_user_pages_are_reachable_and_kernel_pages_are_not(init: Option<&Process>) -> bool {
+    let Some(init) = init else {
+        return false;
+    };
+    let process = &init.space;
+
+    let user_reaches = [init.entry, init.stack_top - 8]
+        .iter()
+        .all(|&addr| process.reachable_from_ring3(VirtAddr::new(addr)));
+
+    let kernel_hides = [
+        0,
+        layout::HEAP_BASE.as_u64(),
+        layout::kernel().0.as_u64(),
+        layout::TASK_STACKS.as_u64(),
+        xnuil_boot_info::PHYSICAL_MEMORY_OFFSET,
+    ]
+    .iter()
+    .all(|&addr| !process.reachable_from_ring3(VirtAddr::new(addr)));
+
+    // And the kernel's own tree grants ring 3 nothing anywhere, which is a
+    // different question from the one above: that asked about the process's
+    // copy, this asks about the original every process copies from.
+    let kernel = space();
+    let kernel_tree_is_clean = [
+        layout::HEAP_BASE.as_u64(),
+        layout::kernel().0.as_u64(),
+        xnuil_boot_info::PHYSICAL_MEMORY_OFFSET,
+    ]
+    .iter()
+    .all(|&addr| !kernel.reachable_from_ring3(VirtAddr::new(addr)));
+
+    // And no *intermediate* in the kernel's half carries `USER` either, which
+    // the three checks above cannot see: they ask what the CPU computes, and
+    // the CPU ANDs the leaf in, so a kernel leaf without `USER` hides any
+    // number of stray bits above it. Those bits are what turns a single
+    // mislabelled leaf into a hole rather than a harmless mistake.
+    let strays = kernel.user_intermediates_in_kernel_half();
+    if strays != 0 {
+        println!("       {strays} kernel-half intermediates carry USER");
+    }
+
+    user_reaches && kernel_hides && kernel_tree_is_clean && strays == 0
 }
 
 /// The image's permissions survived into the page tables.
@@ -1558,7 +1647,7 @@ fn test_the_handoff_came_back(machine: &Machine) -> bool {
     true
 }
 
-pub fn run(machine: &Machine) -> ! {
+pub fn run(machine: &Machine, init: Option<&Process>) -> ! {
     println!();
     println!("kernel self-tests");
 
@@ -1664,6 +1753,14 @@ pub fn run(machine: &Machine) -> ! {
     record(
         "paging: unmapping frees the page tables",
         test_unmapping_frees_the_page_tables(),
+    );
+    record(
+        "paging: a process tree is empty below and the kernel's above",
+        test_process_space_shares_the_kernel_half(),
+    );
+    record(
+        "user: the program is reachable from ring 3 and the kernel is not",
+        test_user_pages_are_reachable_and_kernel_pages_are_not(init),
     );
 
     record(

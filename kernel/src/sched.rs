@@ -29,8 +29,10 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::arch::x86_64::cpu;
+use crate::arch::x86_64::{cpu, gdt};
 use crate::backtrace;
+use crate::memory::paging::{self, AddressSpace};
+use crate::memory::{self, Frame};
 use crate::sync::IrqSpinLock;
 use crate::task::{SpawnError, State, Task, TaskId, switch};
 
@@ -137,7 +139,7 @@ impl Scheduler {
     /// continuation that has already been consumed. The first time, `rsp` is
     /// still zero and it is a loud fault on an unusable stack; every time after
     /// it is a plausible stale frame and it is silent.
-    fn pick_next(&mut self) -> Option<(*mut u64, u64)> {
+    fn pick_next(&mut self) -> Option<Switch> {
         let from = self.current;
         let count = self.tasks.len();
 
@@ -162,11 +164,35 @@ impl Scheduler {
         let stack = self.tasks[to].stack;
         backtrace::set_current_stack(stack.0, stack.1);
 
-        // Through the `Box`, so the pointer survives the `Vec` growing.
-        let save = &raw mut self.tasks[from].rsp;
-        let load = self.tasks[to].rsp;
-        Some((save, load))
+        Some(Switch {
+            // Through the `Box`, so the pointer survives the `Vec` growing.
+            save: &raw mut self.tasks[from].rsp,
+            load: self.tasks[to].rsp,
+            // Resolved here, while the scheduler lock is held and the `Task` is
+            // in hand, rather than by handing `schedule` a borrow of the
+            // `AddressSpace` -- `Frame` is `Copy`, so nothing about a process's
+            // tables outlives this lock. Editing an address space from under
+            // the scheduler lock would put `SCHEDULER` above `KERNEL_SPACE`,
+            // and that is the one lock order this kernel does not have.
+            root: self.tasks[to]
+                .space
+                .as_ref()
+                .map_or_else(memory::kernel_root_uncontended, AddressSpace::root),
+            kernel_rsp: stack.1,
+        })
     }
+}
+
+/// Everything `schedule` needs to leave one task and arrive in another.
+struct Switch {
+    /// Where to store the outgoing task's `rsp`.
+    save: *mut u64,
+    /// The incoming task's saved `rsp`.
+    load: u64,
+    /// The PML4 the incoming task runs on.
+    root: Frame,
+    /// Top of the incoming task's kernel stack, for the TSS.
+    kernel_rsp: u64,
 }
 
 /// Choose a successor and switch to it.
@@ -181,8 +207,16 @@ fn schedule() {
         guard.as_mut().and_then(Scheduler::pick_next)
     };
 
-    if let Some((save, load)) = switch {
-        unsafe { switch::switch_to(save, load) };
+    if let Some(switch) = switch {
+        unsafe {
+            // Both before `switch_to`, and both safe to do here despite still
+            // being on the outgoing task's stack: that stack is in the kernel's
+            // half, which every tree maps identically, so the instruction after
+            // the `mov cr3` is exactly where it was.
+            gdt::set_kernel_stack(switch.kernel_rsp);
+            paging::activate_root(switch.root);
+            switch::switch_to(switch.save, switch.load);
+        }
     }
 
     // Reached whenever something switches back here, which may be much later

@@ -28,6 +28,7 @@ mod heap;
 mod layout;
 mod machine;
 mod memory;
+mod process;
 mod report;
 mod sched;
 #[cfg(feature = "selftest")]
@@ -166,20 +167,61 @@ fn run(machine: Machine) -> ! {
         println!("xnuil: no usable timer; leaving interrupts off");
     }
 
+    // Loaded but not yet entered. Building the tree and running in it are
+    // separate failures with separate causes, and keeping them separate means
+    // the mappings can be inspected -- by the report and by the tests -- from
+    // ring 0, where a wrong answer is still printable.
+    let init = load_init(&machine);
+
     #[cfg(feature = "selftest")]
-    selftest::run(&machine);
+    selftest::run(&machine, init.as_ref());
 
     #[cfg(not(feature = "selftest"))]
     {
         println!();
         console::set_color(Color::YELLOW);
-        println!("phase 6 complete: task 0 is leaving, the scheduler has it.");
+        match init {
+            Some(_) => println!("init.elf is mapped in a tree of its own. Ring 3 is next."),
+            None => println!("phase 6 complete: task 0 is leaving, the scheduler has it."),
+        }
         console::set_color(Color::WHITE);
 
         // Not `halt_forever`. The machine now idles rather than stopping: the
         // idle task halts, the timer wakes it, and finding nothing to do it
         // halts again.
         sched::exit()
+    }
+}
+
+/// Parse and lay out the program the bootloader carried across, if there is one.
+///
+/// Not fatal when there is not, and not fatal when it will not load. A kernel
+/// that refuses to boot without a shell is worse than one that says why it has
+/// none -- and at this point in the boot everything else already works, so
+/// there is a console to say it on.
+fn load_init(machine: &Machine) -> Option<process::Process> {
+    if machine.initrd.is_empty() {
+        println!("  init          absent; no userspace this boot");
+        return None;
+    }
+
+    match process::Process::load(machine.initrd) {
+        Ok(process) => {
+            let (low, high) = process::Process::span(machine.initrd).unwrap_or((0, 0));
+            println!(
+                "  init          {low:#018x}..{high:#018x} entry {:#018x} stack {:#018x}",
+                process.entry, process.stack_top,
+            );
+            println!(
+                "                pml4 {:#018x}",
+                process.space.root().start().as_u64(),
+            );
+            Some(process)
+        }
+        Err(error) => {
+            println!("  init          will not load ({error:?}); no userspace this boot");
+            None
+        }
     }
 }
 

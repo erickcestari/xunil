@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 xnuil-boot-info = { path = "../boot_info" }
+xnuil-elf = { path = "../elf" }
 
 [features]
 # Run the self-tests instead of the boot report's tail, and report the result

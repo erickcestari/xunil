@@ -14,8 +14,10 @@ pub mod table;
 
 use xnuil_boot_info::{BootInfo, MemoryKind, MemoryRegion};
 
-pub use addr::{Frame, Page, VirtAddr};
+pub use addr::{Frame, Page, PhysAddr, VirtAddr};
 pub use frame::Stats;
+
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::IrqSpinLock;
 use frame::BitmapAllocator;
@@ -146,7 +148,24 @@ pub fn reclaim_handoff(regions: &[MemoryRegion]) -> usize {
 /// the lock only at the end is deliberate: the build and the pre-flight are the
 /// slow parts and neither needs it.
 fn publish_kernel_space(space: AddressSpace) {
+    KERNEL_ROOT.store(space.root().start().as_u64(), Ordering::Relaxed);
     *KERNEL_SPACE.lock() = Some(space);
+}
+
+/// [`kernel_root`] without the lock. Zero until `paging::init` has finished.
+///
+/// A cached copy of one immutable field, not a second source of truth: the
+/// kernel's PML4 frame is chosen once and never moves. It exists because the
+/// scheduler needs it while holding its own lock, and `KERNEL_SPACE` under
+/// `SCHEDULER` would invent a lock order this kernel has so far managed without
+/// -- for a value that cannot change.
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// The kernel's PML4 frame, readable from anywhere, including a handler.
+pub fn kernel_root_uncontended() -> Frame {
+    let root = KERNEL_ROOT.load(Ordering::Relaxed);
+    debug_assert!(root != 0, "kernel root read before paging::init");
+    Frame::containing(PhysAddr::new(root))
 }
 
 /// Panics if paging has not been initialised, for the same reason [`with`] does.

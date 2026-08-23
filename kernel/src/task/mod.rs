@@ -22,6 +22,7 @@ use alloc::string::String;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::layout;
+use crate::memory::paging::AddressSpace;
 use crate::memory::table::{Caching, Flags};
 use crate::memory::{self, Page, VirtAddr};
 
@@ -53,6 +54,17 @@ pub struct Task {
 
     /// `(lowest, one past highest)` of the mapped stack, excluding the guard.
     pub stack: (u64, u64),
+
+    /// The tree this task runs in, or `None` for the kernel's own.
+    ///
+    /// `None` means "the kernel's", not "whatever `cr3` happens to hold". The
+    /// distinction only shows up once something else has changed `cr3`: a
+    /// kernel task scheduled after a process would keep running on that
+    /// process's tree, which works -- the upper half is identical -- right up
+    /// until something reads `cr3` and believes the answer. `AddressSpace::
+    /// active` does exactly that, and so the self-tests would quietly be
+    /// interrogating a process's page tables.
+    pub space: Option<AddressSpace>,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -75,6 +87,7 @@ impl Task {
             state: State::Running,
             rsp: 0,
             stack,
+            space: None,
         }
     }
 
@@ -110,6 +123,7 @@ impl Task {
             state: State::Runnable,
             rsp,
             stack: (low, high),
+            space: None,
         })
     }
 }

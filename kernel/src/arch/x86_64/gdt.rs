@@ -158,6 +158,27 @@ pub fn nmi_stack_range() -> (u64, u64) {
     (base, base + IST_STACK_SIZE as u64)
 }
 
+/// Point `rsp0` at the stack the next ring 3 -> ring 0 transition should use.
+///
+/// Called on *every* context switch, not only when the incoming task is a
+/// process. A kernel task cannot fault out of ring 3 and so cannot read this,
+/// which makes "skip it for kernel tasks" look free -- and it is not: the value
+/// left behind is the last *process* to run, and the next process to enter the
+/// kernel lands on that one's stack, with both of them live in it. Two tasks
+/// interleaved on one stack is not a fault, it is a corruption, and it needs
+/// two processes and a particular interleaving to show up at all.
+///
+/// Cheap enough that being clever has nothing to win: one store to a cache line
+/// the CPU is about to read anyway.
+///
+/// # Safety
+/// `top` must be the top of a mapped, writable kernel stack.
+pub unsafe fn set_kernel_stack(top: u64) {
+    // Not `get_mut`: the TSS is live, and a `&mut` to it while the CPU may be
+    // reading it is exactly the aliasing `Global` exists to keep honest.
+    unsafe { (&raw mut (*TASK_STATE.get()).rsp0).write(top) };
+}
+
 /// Install our GDT and TSS, and reload every segment register from them.
 ///
 /// # Safety
@@ -165,8 +186,8 @@ pub fn nmi_stack_range() -> (u64, u64) {
 pub unsafe fn init(kernel_stack_top: u64) {
     unsafe {
         let tss = TASK_STATE.get_mut();
-        // Used on a ring 3 -> ring 0 transition. Nothing does that until phase
-        // 7, but it is the correct value now and one line to set.
+        // The boot context's stack. Every switch overwrites this with the
+        // incoming task's, through `set_kernel_stack`.
         tss.rsp0 = kernel_stack_top;
         tss.ist1 = stack_top(&DOUBLE_FAULT_STACK);
         tss.ist2 = stack_top(&NMI_STACK);
