@@ -10,7 +10,7 @@ either binary links against.
 $ just run-kvm
 ```
 
-## What exists today (phase 1)
+## What exists today (phase 2)
 
 A UEFI application boots, loads the kernel off the ESP, builds page tables, and
 enters a higher-half kernel that owns its own descriptor tables and reports what
@@ -33,11 +33,17 @@ xnuil bootloader (serial loopback ok)
 ...
        free now 461.2 MiB
 
+frame allocator
+  bitmap        0x0000000001780000  16.0 KiB (4 frames)
+  frames        130757 total, 117868 free, 12889 used
+  covering      510.7 MiB, 460.4 MiB allocatable
+  round trip    0x0000000000100000 taken=true zeroed=true returned=true
+
 descriptor tables
   cs 0x0008   ss 0x0010   rflags 0x00000082
   idt 256 vectors; int3 taken and returned (0 -> 1)
 
-phase 1 complete: halting.
+phase 2 complete: halting.
 ```
 
 Everything goes to COM1 *and* to a framebuffer text console.
@@ -67,7 +73,7 @@ backtrace:
 |---|---|---|
 | `boot_info/` | The `#[repr(C)]` handoff ABI. Compiled into both binaries, so it cannot drift. | any |
 | `boot/` | UEFI application: our own protocol bindings, ELF loader, page-table builder. | `x86_64-unknown-uefi` |
-| `kernel/` | The kernel: descriptor tables, trap entry, console, serial, spinlock. | `x86_64-unknown-none` |
+| `kernel/` | The kernel: descriptor tables, trap entry, frame allocator, console, serial, spinlock. | `x86_64-unknown-none` |
 
 The bootloader's `src/uefi/` is the interesting part: `EFI_BOOT_SERVICES`,
 `EFI_SYSTEM_TABLE`, GOP and the file protocols, declared field by field with
@@ -128,7 +134,9 @@ kmain (kernel/)
    |-- validate magic and version, or refuse to run
    |-- serial + framebuffer console
    |-- our own GDT, a TSS with IST stacks, a 256-entry IDT
-   `-- report CPU, handoff, memory map and descriptor tables
+   |-- a frame allocator over the usable regions   <- after the IDT, so a bug
+   `-- report CPU, handoff, memory and tables         in it faults rather than
+                                                      triple-faulting
 ```
 
 Two details in there are load-bearing and easy to get wrong:
@@ -164,8 +172,9 @@ directory through QEMU's `vvfat` driver instead.
 
 ## Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md). Next up: a physical frame allocator
-over the memory map the bootloader hands across.
+See [docs/ROADMAP.md](docs/ROADMAP.md). Next up: the kernel takes over paging —
+its own mapper, real W^X, and dropping the identity map the bootloader left
+behind.
 
 ## Third-party content
 

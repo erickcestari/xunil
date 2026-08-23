@@ -32,24 +32,40 @@ frame-pointer backtrace. `just test` runs it all and exits with a status.
 > the direction flag clear on entry, an interrupt does not clear it, and a
 > compiler-generated `rep movsb` in a handler would run backwards.
 
-## Phase 2 — physical frame allocator
+## Phase 2 — physical frame allocator ✅
 
-Bitmap over the `Usable` regions in `BootInfo`, with the bitmap itself placed in
-the largest usable region and reached through the direct map.
+A bitmap, one bit per 4 KiB frame, carved out of the largest `Usable` region and
+reached through the direct map. `alloc` / `free` / `is_free` / `stats`, single
+frames, always zeroed. 16 KiB of metadata for a 512 MiB machine.
 
-> `Bootloader`-kind regions are 44 MiB of perfectly good RAM, and they are *not*
-> free yet: the page tables we are running on live in `PageTables`, and the
-> firmware structures we may still want live in `Bootloader`. Both become
-> reclaimable at the end of phase 3, not before.
+> The bitmap starts as all *ones* and bits are cleared only for memory the map
+> positively describes as usable, so a region nobody accounted for stays
+> un-allocatable rather than being handed out. Coverage stops at the highest
+> usable byte (`0x1fec5000` here) rather than at the top of the mapped address
+> space; sizing to 4 GiB would spend 128 KiB describing MMIO that will never be
+> a frame.
+>
+> Two things are reserved *after* the usable regions are released, because they
+> overlap what was just freed: everything below 1 MiB (legacy structures, and
+> SMP will want a real-mode trampoline down there; it also makes physical zero
+> permanently invalid) and the bitmap's own frames.
+>
+> `Bootloader` and `PageTables` are 44 MiB of perfectly good RAM that stays
+> reserved: the page tables we are running on are in it. Phase 3 reclaims them.
 
-Wants: the IST stacks are 16 KiB `.bss` statics because there is no allocator.
-Once there is one, they should come from it.
+Correction to what this file used to say: the IST stacks should *not* move onto
+the allocator. They have to exist before anything can fault, which means before
+the allocator exists, and `memory::init` deliberately runs after
+`arch::x86_64::init` so an allocator bug is a page-fault dump rather than a
+triple fault. They stay `.bss` statics for the boot CPU; secondary CPUs get
+allocated ones when SMP arrives and the allocator is long since trusted.
 
 ## Phase 3 — paging ownership
 
 A mapper over the direct map: `map` / `unmap` / `translate`, real W^X, guard
 pages, 4 KiB splitting of 2 MiB entries. Then **drop the identity map**, and
-reclaim `Bootloader` and `PageTables`.
+reclaim `Bootloader` and `PageTables` — `memory::is_free` is how you check the
+reclaim actually landed, which is why phase 2 chose a bitmap over a free list.
 
 > Unmapping the identity map is the first change that can kill the kernel with
 > no output at all. Prove every access has moved to the direct map first.

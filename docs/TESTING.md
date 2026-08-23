@@ -140,10 +140,16 @@ $ just test
   [ ok ] entry: all registers survive an interrupt
   [ ok ] #PF: cr2 and error code decode
   [ ok ] #GP: non-canonical write
+  [ ok ] frames: alloc and free flip is_free
+  [ ok ] frames: a round trip leaks nothing
+  [ ok ] frames: allocations come back zeroed
+  [ ok ] frames: allocations are writable
+  [ ok ] frames: 1024 allocations are distinct
+  [ ok ] frames: nothing reserved is handed out
   [ .. ] #DF: stack overflow lands on IST1
   [ ok ] #DF: stack overflow lands on IST1
 
-  5 passed, 0 failed
+  11 passed, 0 failed
   PASS
 $ echo $?
 0
@@ -190,6 +196,31 @@ Four things about this are easy to get wrong and worth knowing:
   set the `#DF` IST index to 0 in `kernel/src/arch/x86_64/idt.rs` and the run
   goes from `PASS` to `FAIL: qemu exited 0`, because without a known-good stack
   to switch to the double fault becomes a triple fault.
+
+## Writing a test that can actually fail
+
+The reservation test is worth copying the shape of, and worth knowing why its
+first version was worthless.
+
+It started out allocating a thousand frames and checking none of them landed
+inside the bitmap or the kernel image. That passes whether or not the
+reservations exist: allocation starts at 1 MiB, the bitmap lives at 24 MiB, and
+a thousand frames only covers 4 MiB, so the batch never came close. Deleting the
+bitmap's own reservation left all eleven tests green.
+
+The fix was to stop sampling and ask the invariant directly -- walk every frame
+in each reserved range and assert `is_free` is false. Now removing either
+reservation fails immediately and says which frame and which range:
+
+```
+$ just test
+       the bitmap itself: Frame(0x0000000001780000) is free but must not be
+  [FAIL] frames: nothing reserved is handed out
+  10 passed, 1 failed
+```
+
+Whenever a test is added here, delete the code it covers and confirm it goes
+red. A test that has never failed has not been tested.
 
 ## Reading a backtrace
 
