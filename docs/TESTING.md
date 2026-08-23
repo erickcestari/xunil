@@ -35,8 +35,10 @@ just run              # software emulation (TCG)
 just run-kvm          # hardware virtualisation
 just run-headless     # no window, serial only
 just run mem=2G       # every run recipe takes a memory size
+just test             # the self-tests; exits 0 or non-zero
 just debug            # halted at reset, gdb stub on :1234
 just gdb              # attach to the above with kernel symbols
+just sym <addr>...    # resolve backtrace addresses to file and line
 ```
 
 `just run` leaves the guest running after the kernel halts — `-no-shutdown` is
@@ -130,20 +132,81 @@ Feed that to gdb:
 In practice serial `println!` beats this almost every time, which is why the
 port comes up on the bootloader's third line.
 
-## Headless and CI
+## The self-tests
 
 ```sh
-qemu-system-x86_64 ... -display none -serial file:build/serial.log
+$ just test
+  [ ok ] #BP: int3 is taken and returns
+  [ ok ] entry: all registers survive an interrupt
+  [ ok ] #PF: cr2 and error code decode
+  [ ok ] #GP: non-canonical write
+  [ .. ] #DF: stack overflow lands on IST1
+  [ ok ] #DF: stack overflow lands on IST1
+
+  5 passed, 0 failed
+  PASS
+$ echo $?
+0
 ```
 
-For automated tests, phase 1 onward will use QEMU's debug-exit device:
+The kernel is built with `--features selftest`, which swaps the boot report's
+tail for the fault tests, and reports through QEMU's debug-exit device
+(`-device isa-debug-exit,iobase=0xf4,iosize=0x04`). A write to port `0xf4` makes
+QEMU exit with `(value << 1) | 1`, so `0x10` becomes status 33 and `just test`
+maps that back to a shell 0.
 
-```
--device isa-debug-exit,iobase=0xf4,iosize=0x04
+Four things about this are easy to get wrong and worth knowing:
+
+- **`timeout` plus `-serial stdio` stops QEMU dead on an interactive terminal.**
+  `timeout` runs its child in a *new process group*, so from a shell prompt QEMU
+  lands in a background process group. `-serial stdio` then calls `tcsetattr()`
+  to put the terminal in raw mode, and a background process group doing that
+  gets **SIGTTOU**, which stops the process before it executes a single
+  instruction. The symptom is a run that prints nothing at all -- not even
+  OVMF's own `BdsDxe:` lines -- and then dies at the timeout. It only shows up
+  interactively; redirect stdin anywhere and it vanishes, which makes it easy to
+  ship. `just test` therefore runs QEMU with `< /dev/null`; a test has no
+  business reading the keyboard. To see it for yourself:
+
+  ```sh
+  $ ps -o pid,pgid,tpgid,stat,wchan:16 -C qemu-system-x86_64
+      PID    PGID   TPGID STAT WCHAN
+    67925   67924   67898 Tl   do_signal_stop     # T = stopped, PGID != TPGID
+  ```
+
+  `timeout --foreground` also fixes it, but leaves QEMU raw-moding your terminal
+  for the length of the test, which is worse if the run has to be killed.
+
+- **`-no-shutdown` swallows the debug-exit device.** It makes QEMU pause on a
+  guest shutdown request instead of exiting, so the tests all pass and the run
+  then hangs until the timeout kills it. `just test` therefore uses
+  `qemu_test`, which is the shared command *without* that flag; interactive runs
+  keep it so a triple fault stays on screen.
+- **The exit status is always odd**, because of the `| 1`. Status 0 is not
+  reachable from the guest, which is why the recipe translates rather than
+  passing it through.
+- **A triple fault exits 0** under `-no-reboot`, and the recipe treats any
+  unexpected status as a failure. That is what makes the `#DF` test meaningful:
+  set the `#DF` IST index to 0 in `kernel/src/arch/x86_64/idt.rs` and the run
+  goes from `PASS` to `FAIL: qemu exited 0`, because without a known-good stack
+  to switch to the double fault becomes a triple fault.
+
+## Reading a backtrace
+
+Faults and panics print frame addresses, not symbols — resolving them in-kernel
+would mean embedding a symbol table in the image. Pass them to `just sym`:
+
+```sh
+$ just sym 0xffffffff800016c2 0xffffffff800016d0 0xffffffff80000cb9
+core::ptr::read_volatile::<u64> at .../core/src/ptr/mod.rs:2084
+xnuil::fault_depth_three::middle at kernel/src/main.rs:96
+xnuil::fault_depth_three at kernel/src/main.rs:98
 ```
 
-The kernel writes a byte to port `0xf4` and QEMU exits with `(code << 1) | 1`,
-so a test run gets a real exit status instead of a timeout.
+The walk needs `-C force-frame-pointers=yes`, which `.cargo/config.toml` already
+sets. It refuses to follow a frame pointer that is not 8-aligned, not inside a
+registered stack, or not moving upwards — a backtrace that faults while
+reporting a fault produces a double fault and no output at all.
 
 ## Checking the images
 

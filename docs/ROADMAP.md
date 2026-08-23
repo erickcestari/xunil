@@ -8,18 +8,29 @@ gotcha column is the part that costs an evening if you meet it unprepared.
 UEFI bootloader with hand-written protocol bindings, ELF64 loader, page-table
 builder, higher-half handoff, serial and framebuffer consoles.
 
-## Phase 1 — GDT, TSS, IDT
+## Phase 1 — GDT, TSS, IDT ✅
 
-Our own GDT (null, kernel code/data, user code/data, TSS), `ltr`, and a
-256-entry IDT with `extern "x86-interrupt"` handlers. Page-fault handler decodes
-`cr2` and the error-code bits.
+Our own GDT (null, kernel code/data, user data/code, TSS), a TSS with IST
+stacks, and a 256-entry IDT. Entry is naked assembly building a full
+15-register `TrapFrame`, not `extern "x86-interrupt"`: that ABI is still
+unstable and exposes no general-purpose registers, and phase 6 needs the full
+frame anyway. Faults print a decoded error code, every register and a
+frame-pointer backtrace. `just test` runs it all and exits with a status.
 
-> The user selectors have to sit in the order `sysret` assumes, because it
-> derives `cs` and `ss` from `STAR[63:48]` rather than reading them. Getting the
-> order wrong is invisible until phase 7. Give the double-fault handler its own
-> IST stack, or a stack overflow becomes a triple fault with no diagnostics.
-
-Wants back: `read_cr2`, removed in phase 0 for having no caller yet.
+> The user selectors sit in the order `sysret` assumes, because it derives `cs`
+> and `ss` from `STAR[63:48]` rather than reading them; the order is wrong-able
+> in a way that stays invisible until phase 7. `#DF` runs on IST1 — with the
+> IST index set to 0 the stack-overflow test triple-faults instead, which is
+> worth reproducing once.
+>
+> Three things cost real time here, all of them in the harness rather than the
+> kernel. `-no-shutdown` makes QEMU pause rather than exit, which silently
+> swallows the debug-exit device. `timeout` puts QEMU in a background process
+> group, where `-serial stdio` calling `tcsetattr` earns it a SIGTTOU and stops
+> it dead — visible only from an interactive terminal, so `just test` redirects
+> stdin from `/dev/null`. And `isr_common` needs `cld`: the System V ABI wants
+> the direction flag clear on entry, an interrupt does not clear it, and a
+> compiler-generated `rep movsb` in a handler would run backwards.
 
 ## Phase 2 — physical frame allocator
 
@@ -30,6 +41,9 @@ the largest usable region and reached through the direct map.
 > free yet: the page tables we are running on live in `PageTables`, and the
 > firmware structures we may still want live in `Bootloader`. Both become
 > reclaimable at the end of phase 3, not before.
+
+Wants: the IST stacks are 16 KiB `.bss` statics because there is no allocator.
+Once there is one, they should come from it.
 
 ## Phase 3 — paging ownership
 
@@ -61,14 +75,19 @@ and provide `uptime()` / `sleep()`.
 > The spinlock in `kernel/src/sync.rs` needs an interrupt-disabling variant the
 > moment handlers can take locks.
 
+Wants back: `cpu::enable_interrupts`, dropped in phase 1 for having no safe
+caller. The IDT already uses interrupt gates, so `IF` is handled correctly the
+moment this lands.
+
 ## Phase 6 — tasks and context switching
 
 `Task` with its own kernel stack, `switch_to` in `naked_asm!` saving the
 callee-saved set and swapping `rsp`. Cooperative first, then preemption driven
 by the timer IRQ.
 
-> Preemptive switching happens on the interrupt frame, not the C ABI frame.
-> Build cooperative switching first and get it right; retrofitting is worse.
+> Preemptive switching happens on the interrupt frame, not the C ABI frame —
+> which phase 1 already built: `trap::TrapFrame` is the complete register set
+> and `dispatch` can rewrite any of it, `rip` included.
 
 ## Phase 7 — userspace and syscalls
 
@@ -78,7 +97,14 @@ can reuse the logic already in `boot/src/elf.rs`.
 
 > `IA32_FMASK` must clear `IF`: `syscall` does not disable interrupts by itself,
 > and an interrupt arriving on the user stack before `swapgs` is a root exploit.
-> Validate every user pointer against the user half before dereferencing it.
+> Validate every user pointer against the user half before dereferencing it —
+> and generalise the one-shot fault interception in `kernel/src/selftest.rs`
+> into a real exception table while doing it.
+>
+> `swapgs` also belongs in `isr_common`, conditional on the saved `cs`; phase 1
+> deliberately left it out because nothing lives in `GS.base` yet. Note that
+> `gdt::reload_segments` zeroes the FS and GS bases as a side effect of writing
+> their selectors, so the per-CPU block must be installed strictly after it.
 
 ## Phase 8 — PS/2 keyboard
 
