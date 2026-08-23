@@ -109,10 +109,6 @@ impl VirtAddr {
         Self(self.0 & !(align - 1))
     }
 
-    pub const fn align_up(self, align: u64) -> Self {
-        Self((self.0 + align - 1) & !(align - 1))
-    }
-
     /// Where `phys` appears in the direct map.
     pub const fn from_phys(phys: PhysAddr) -> Self {
         Self(phys.as_u64() + PHYSICAL_MEMORY_OFFSET)

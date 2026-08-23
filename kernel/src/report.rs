@@ -108,13 +108,21 @@ fn report_round_trip() {
         core::ptr::write_volatile(ptr, PATTERN);
         core::ptr::read_volatile(ptr)
     };
+
+    // Take the write permission away and read it back out of the tables. The
+    // page stays readable, so this proves `protect` reached the entry without
+    // needing a fault to prove it.
+    let protected = unsafe { memory::protect(page, Flags::NONE, Caching::WriteBack) }.is_ok()
+        && matches!(memory::translate(page.start()), Some(t) if !t.flags.contains(Flags::WRITABLE));
+
     let returned = unsafe { memory::unmap(page) };
 
     println!(
-        "  round trip    {:#018x} -> {:?} wrote={} unmapped={}",
+        "  round trip    {:#018x} -> {:?} wrote={} protected={} unmapped={}",
         page.start().as_u64(),
         frame,
         read_back == PATTERN,
+        protected,
         matches!(returned, Ok(back) if back == frame),
     );
     memory::free(frame);

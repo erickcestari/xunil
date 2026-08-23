@@ -51,24 +51,17 @@ impl PageSize {
 ///
 /// Carried around because bit 7 means two different things depending on it, and
 /// there is no way to tell from the entry alone. See [`Entry::is_huge`].
+///
+/// There is deliberately no `Pt` variant. In a page table bit 7 is `PAT`, so
+/// "is this entry huge?" is not a question with an answer there -- a page-table
+/// entry is always a leaf. Leaving the variant out makes the question unaskable
+/// rather than answerable-and-wrong, which matters because a write-combining
+/// 4 KiB page has bit 7 set and anything that asked would be told yes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
     Pml4,
     Pdpt,
     Pd,
-    Pt,
-}
-
-impl Level {
-    /// The next level down, or `None` at the bottom.
-    pub const fn below(self) -> Option<Self> {
-        match self {
-            Self::Pml4 => Some(Self::Pdpt),
-            Self::Pdpt => Some(Self::Pd),
-            Self::Pd => Some(Self::Pt),
-            Self::Pt => None,
-        }
-    }
 }
 
 /// The memory type a mapping asks the cache for.
@@ -142,9 +135,6 @@ impl Flags {
         Self(self.0 | other.0)
     }
 
-    pub const fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
 }
 
 impl core::ops::BitOr for Flags {
@@ -209,14 +199,13 @@ impl Entry {
     /// Is this entry a leaf rather than a pointer to the next table?
     ///
     /// Takes the level because bit 7 is `PS` in a page directory and `PAT` in a
-    /// page table. A write-combining 4 KiB page has bit 7 set, so a level-blind
-    /// version reports it as a 2 MiB page and every address derived from it is
-    /// garbage -- a bug that only appears once the framebuffer turns
-    /// write-combining, several commits after the walker looked finished.
+    /// page table, and [`Level`] has no `Pt` variant so the ambiguous case
+    /// cannot be reached at all.
     pub const fn is_huge(self, level: Level) -> bool {
         match level {
             Level::Pdpt | Level::Pd => self.0 & BIT_HUGE != 0,
-            Level::Pml4 | Level::Pt => false,
+            // A PML4 entry is always a pointer; bit 7 is ignored there.
+            Level::Pml4 => false,
         }
     }
 
@@ -360,9 +349,5 @@ impl PageTable {
     /// space -- there is no instant at which the range is unmapped.
     pub fn set(&self, index: usize, entry: Entry) {
         unsafe { core::ptr::write_volatile(self.entries.get().cast::<Entry>().add(index), entry) };
-    }
-
-    pub fn is_empty(&self) -> bool {
-        (0..ENTRIES).all(|index| !self.get(index).is_present())
     }
 }

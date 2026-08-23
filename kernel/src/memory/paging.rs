@@ -64,6 +64,21 @@ pub unsafe fn init_features() {
 /// the PAT bit that no entry sets by accident.
 const PAT_LAYOUT: u64 = 0x0007_0401_0007_0406;
 
+/// Reject an address the CPU would reject before the walk even started.
+///
+/// Worth checking rather than leaving to the hardware: the index helpers mask
+/// to nine bits, so a non-canonical address does not fail to resolve here, it
+/// resolves somewhere else entirely.
+fn check_canonical(addr: VirtAddr) -> Result<(), MapError> {
+    if addr.is_canonical() {
+        Ok(())
+    } else {
+        Err(MapError::NonCanonical(addr))
+    }
+}
+
+// Variants carry context that is read through `Debug` on the failure path.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub enum MapError {
     /// The frame allocator is empty. Not recoverable here; the caller has to
@@ -223,6 +238,7 @@ impl AddressSpace {
         caching: Caching,
     ) -> Result<(), MapError> {
         let addr = page.start();
+        check_canonical(addr)?;
         let large = PageSize::Size2MiB.bytes();
         if !addr.as_u64().is_multiple_of(large) {
             return Err(MapError::Misaligned(addr.as_u64()));
@@ -254,51 +270,15 @@ impl AddressSpace {
         flags: Flags,
         caching: Caching,
     ) -> Result<usize, MapError> {
+        let mut page = Page::containing(start);
         let mut offset = 0u64;
-        let mut pages = 0;
         while offset < len {
-            unsafe {
-                self.map(
-                    Page::containing(VirtAddr::new(start.as_u64() + offset)),
-                    Frame::containing(PhysAddr::new(phys.as_u64() + offset)),
-                    flags,
-                    caching,
-                )?
-            };
+            let frame = Frame::containing(PhysAddr::new(phys.as_u64() + offset));
+            unsafe { self.map(page, frame, flags, caching)? };
+            page = page.offset(1);
             offset += Page::SIZE;
-            pages += 1;
         }
-        Ok(pages)
-    }
-
-    /// Map `len` bytes with 2 MiB pages, rounding the length up. Returns pages.
-    ///
-    /// # Safety
-    /// As [`map`](Self::map).
-    pub unsafe fn map_large_range(
-        &mut self,
-        start: VirtAddr,
-        phys: PhysAddr,
-        len: u64,
-        flags: Flags,
-        caching: Caching,
-    ) -> Result<usize, MapError> {
-        let large = PageSize::Size2MiB.bytes();
-        let mut offset = 0u64;
-        let mut pages = 0;
-        while offset < len {
-            unsafe {
-                self.map_large(
-                    Page::containing_large(VirtAddr::new(start.as_u64() + offset)),
-                    Frame::containing(PhysAddr::new(phys.as_u64() + offset)),
-                    flags,
-                    caching,
-                )?
-            };
-            offset += large;
-            pages += 1;
-        }
-        Ok(pages)
+        Ok((offset / Page::SIZE) as usize)
     }
 
     /// Change the permissions or memory type of an existing 4 KiB mapping,
@@ -347,20 +327,14 @@ impl AddressSpace {
         flags: Flags,
         caching: Caching,
     ) -> Result<usize, MapError> {
+        let mut page = Page::containing(start);
         let mut offset = 0u64;
-        let mut pages = 0;
         while offset < len {
-            unsafe {
-                self.protect(
-                    Page::containing(VirtAddr::new(start.as_u64() + offset)),
-                    flags,
-                    caching,
-                )?
-            };
+            unsafe { self.protect(page, flags, caching)? };
+            page = page.offset(1);
             offset += Page::SIZE;
-            pages += 1;
         }
-        Ok(pages)
+        Ok((offset / Page::SIZE) as usize)
     }
 
     /// Remove a 4 KiB mapping and hand back the frame it pointed at.
@@ -377,6 +351,7 @@ impl AddressSpace {
     /// As [`map`](Self::map).
     pub unsafe fn unmap(&mut self, page: Page) -> Result<Frame, MapError> {
         let addr = page.start();
+        check_canonical(addr)?;
 
         let entry = table(self.root).get(addr.pml4_index());
         if !entry.is_present() {
@@ -483,6 +458,7 @@ impl AddressSpace {
     /// As [`map`](Self::map).
     unsafe fn page_table_for(&mut self, page: Page) -> Result<Frame, MapError> {
         let addr = page.start();
+        check_canonical(addr)?;
         let pdpt = self.next_table(self.root, addr.pml4_index(), Level::Pml4, page)?;
         let pd = self.next_table(pdpt, addr.pdpt_index(), Level::Pdpt, page)?;
 
