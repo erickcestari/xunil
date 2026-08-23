@@ -412,6 +412,27 @@ pub fn exit() -> ! {
 /// reports "the kernel never reported". So this only halts once it has watched
 /// the tick advance, and otherwise gives the CPU back and lets somebody else
 /// find the problem.
+/// Whether an interrupt is still in service, and so `hlt` would be a stop.
+///
+/// The third condition on idle's halt, and the one this phase made necessary.
+/// An in-service bit that is never cleared raises the processor priority and
+/// stops the local APIC delivering anything at or below it -- including the
+/// timer, since the keyboard's vector `0x21` and the timer's `0x20` are in the
+/// same priority class. So a missing end-of-interrupt anywhere takes the clock
+/// with it, and idle then halts waiting for a tick that cannot come.
+///
+/// The other two conditions cannot see this. "The tick advanced" is a fact
+/// about the past, and it is true exactly once after the timer dies -- which is
+/// once too many, because that halt is the one that never returns.
+///
+/// Only the local APIC is asked. The 8259 has a readable in-service register
+/// too, behind an OCW3, and the fallback path can wedge the same way; it is not
+/// read here, and that is a gap rather than a decision that path does not need
+/// one.
+fn interrupt_in_service() -> bool {
+    crate::arch::x86_64::apic::is_enabled() && crate::arch::x86_64::apic::in_service() != 0
+}
+
 pub extern "C" fn idle(_: u64) {
     let mut last = crate::time::ticks();
     loop {
@@ -426,7 +447,7 @@ pub extern "C" fn idle(_: u64) {
         // that the case which tests for that could fail. It could; but idle
         // reached a `hlt` it could not return from first, and the suite died at
         // the harness timeout instead of naming anything.
-        if now != last && cpu::interrupts_enabled() {
+        if now != last && cpu::interrupts_enabled() && !interrupt_in_service() {
             last = now;
             cpu::halt();
         }
