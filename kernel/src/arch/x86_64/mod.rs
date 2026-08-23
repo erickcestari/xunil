@@ -2,6 +2,7 @@ pub mod apic;
 pub mod cpu;
 pub mod gdt;
 pub mod idt;
+pub mod percpu;
 pub mod pic;
 pub mod pit;
 pub mod port;
@@ -42,6 +43,11 @@ pub unsafe fn init(boot_info: &BootInfo) {
         backtrace::register_stack(nmi_low, nmi_high);
 
         gdt::init(boot_info.kernel_stack_top);
+        // Strictly after `gdt::init`, which reloads every segment register --
+        // and writing a segment register zeroes its hidden base. Installing the
+        // per-CPU block first would leave `GS.base` at zero and the syscall stub
+        // storing through a null pointer.
+        percpu::init();
         idt::init();
     }
 }

@@ -174,9 +174,21 @@ pub fn nmi_stack_range() -> (u64, u64) {
 /// # Safety
 /// `top` must be the top of a mapped, writable kernel stack.
 pub unsafe fn set_kernel_stack(top: u64) {
-    // Not `get_mut`: the TSS is live, and a `&mut` to it while the CPU may be
-    // reading it is exactly the aliasing `Global` exists to keep honest.
-    unsafe { (&raw mut (*TASK_STATE.get()).rsp0).write(top) };
+    unsafe {
+        // Not `get_mut`: the TSS is live, and a `&mut` to it while the CPU may
+        // be reading it is exactly the aliasing `Global` exists to keep honest.
+        (&raw mut (*TASK_STATE.get()).rsp0).write(top);
+        // The same fact, in the place the other entry path reads it from. An
+        // interrupt has the CPU load `rsp0` out of the TSS; `syscall` loads
+        // nothing and leaves the stub to fetch it through `gs:`. One caller
+        // writes both so they cannot drift.
+        super::percpu::set_kernel_rsp(top);
+    }
+}
+
+/// What `rsp0` currently holds. For the self-tests and the fault reporter.
+pub fn kernel_stack() -> u64 {
+    unsafe { (&raw const (*TASK_STATE.get()).rsp0).read() }
 }
 
 /// Install our GDT and TSS, and reload every segment register from them.

@@ -107,6 +107,20 @@ unsafe extern "C" fn isr<const VECTOR: u64>() {
 #[unsafe(naked)]
 unsafe extern "C" fn isr_common() {
     naked_asm!(
+        // `[rsp + 24]` is the saved `cs`: the stub pushed a vector and an error
+        // code, and the CPU pushed `rip` below `cs`. Testing its low two bits
+        // for RPL 3 says the interrupted code was ring 3, and so that `GS.base`
+        // is ring 3's and has to be swapped for the kernel's.
+        //
+        // `test` against a memory operand rather than through a scratch
+        // register, because at this point in an interrupt there is no scratch
+        // register: every one of them still holds the interrupted code's value
+        // and `test_registers_preserved` is what would say so. Flags are
+        // already being restored by `iretq`, so clobbering them is free.
+        "test byte ptr [rsp + 24], 3",
+        "jz 2f",
+        "swapgs",
+        "2:",
         "push rax",
         "push rbx",
         "push rcx",
@@ -166,6 +180,15 @@ pub unsafe extern "C" fn trap_return() -> ! {
         "pop rcx",
         "pop rbx",
         "pop rax",
+        // The mirror of the test in `isr_common`, at the same offset into the
+        // same frame -- which is the entire argument for its correctness. The
+        // predicate does not have to identify every case where `GS.base` is
+        // ring 3's; it has to give the same answer on the way out that it gave
+        // on the way in, or the two bases stay swapped. See `percpu`.
+        "test byte ptr [rsp + 24], 3",
+        "jz 3f",
+        "swapgs",
+        "3:",
         // Drop the vector and error code the stub pushed. `iretq` knows nothing
         // about them and would otherwise treat the vector as the return address.
         "add rsp, 16",
@@ -386,6 +409,30 @@ pub fn report(frame: &TrapFrame) {
             crate::sched::current_id()
         ),
         None => println!("  running {:?}", crate::sched::current_id()),
+    }
+
+    // Phase 7's diagnostic, and the reason it is worth four lines: a kernel
+    // running on ring 3's `GS.base` looks completely normal in every other
+    // field of this dump. If these two disagree, a `swapgs` was missed and
+    // nothing else here will say so.
+    let (base, expected) = (super::percpu::gs_base(), super::percpu::expected_base());
+    if base == expected {
+        println!("  gs base {base:#018x}");
+    } else {
+        println!("  gs base {base:#018x} SHOULD BE {expected:#018x} -- a swapgs was missed");
+    }
+
+    // Printed as a pair because they are one fact stored twice, and a
+    // disagreement locates the bug precisely: `set_kernel_stack` writes both, so
+    // if they differ, something else wrote one of them.
+    let (rsp0, per_cpu) = (
+        super::gdt::kernel_stack(),
+        super::percpu::current().kernel_rsp,
+    );
+    if rsp0 == per_cpu {
+        println!("  kernel rsp {rsp0:#018x}");
+    } else {
+        println!("  kernel rsp tss {rsp0:#018x} != per-cpu {per_cpu:#018x}");
     }
 
     match frame.vector as usize {

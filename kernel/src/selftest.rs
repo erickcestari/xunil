@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use xnuil_boot_info::MemoryKind;
 
 use crate::acpi;
-use crate::arch::x86_64::{apic, cpu, pic};
+use crate::arch::x86_64::{apic, cpu, percpu, pic};
 use crate::arch::x86_64::{gdt, qemu, trap};
 use crate::console::{self, framebuffer::Color};
 use crate::layout;
@@ -431,6 +431,51 @@ fn test_process_space_shares_the_kernel_half() -> bool {
     // frame-accounting tests would notice if it were not.
     memory::free(process.root());
     shares && empty
+}
+
+/// `GS.base` points at the per-CPU block, and an interrupt leaves it there.
+///
+/// The second half is the one worth having. `isr_common` and `trap_return`
+/// decide whether to `swapgs` by testing the saved `cs`, and the failure mode of
+/// getting that wrong is not a fault -- it is a kernel that keeps running with
+/// ring 3's `GS.base`, or worse, with the two permanently exchanged because the
+/// entry swapped and the exit did not. Nothing about that is visible from
+/// inside the handler.
+///
+/// Taking an `int3` from ring 0 exercises the ring-0 answer, which must be "do
+/// not swap" in both directions. The ring-3 answer is exercised by every
+/// syscall the program makes.
+fn test_gs_base_survives_an_interrupt() -> bool {
+    let expected = percpu::expected_base();
+    if percpu::gs_base() != expected || expected == 0 {
+        return false;
+    }
+
+    unsafe { core::arch::asm!("int3", options(nomem, nostack)) };
+
+    percpu::gs_base() == expected
+}
+
+/// The TSS and the per-CPU block name the same kernel stack.
+///
+/// Two copies of one fact, written by one function, read by the two different
+/// paths into the kernel: an interrupt has the CPU load `rsp0` out of the TSS,
+/// and `syscall` loads nothing at all and leaves the stub to fetch it through
+/// `gs:`. They are checked against the *running task's* stack rather than
+/// against each other, because agreeing on the wrong value is the failure this
+/// is for -- a stale entry from whichever task ran last.
+fn test_kernel_stack_is_the_running_task_s(machine: &Machine) -> bool {
+    // Somewhere else and back, so the value under test was written by a real
+    // switch rather than left over from boot. Coming back is the half that
+    // matters: leaving writes the idle task's stack, and if nothing wrote ours
+    // on the return trip these would still be holding idle's.
+    sched::yield_now();
+
+    // Task 0's stack is the bootloader's, not one out of the arena -- it
+    // adopted the context it was already running on. `stack_range` would answer
+    // for the arena slot nothing put it in.
+    let (_, high) = machine.kernel_stack_range();
+    percpu::current().kernel_rsp == high && gdt::kernel_stack() == high
 }
 
 /// The loaded program is reachable from ring 3 and the kernel is not.
@@ -1757,6 +1802,14 @@ pub fn run(machine: &Machine, init: Option<&Process>) -> ! {
     record(
         "paging: a process tree is empty below and the kernel's above",
         test_process_space_shares_the_kernel_half(),
+    );
+    record(
+        "percpu: gs base survives an interrupt",
+        test_gs_base_survives_an_interrupt(),
+    );
+    record(
+        "percpu: the tss and the per-cpu block name the running task's stack",
+        test_kernel_stack_is_the_running_task_s(machine),
     );
     record(
         "user: the program is reachable from ring 3 and the kernel is not",
