@@ -405,22 +405,140 @@ at 64 tasks. Reaping wants a task that is not the one exiting, which wants the
 blocked/wake machinery phase 8 brings. `MAX_TASKS` is a limit on how many can be
 named by arithmetic in a fault dump, not on how many can exist.
 
-## Phase 7 — userspace and syscalls
+## Phase 7 — userspace and syscalls ✅
 
-Ring-3 mappings, `SYSCALL` / `SYSRET` via `IA32_STAR`, `IA32_LSTAR`,
-`IA32_FMASK`, a per-CPU block reached through `swapgs`, and an ELF64 loader that
-can reuse the logic already in `boot/src/elf.rs`.
+`init.elf` is read off the ESP by the bootloader, mapped into an address space
+of its own, and entered in ring 3. It prints through `write`, reports its own
+`cs` back as `0x23`, hands the kernel two bad pointers and gets an error for
+each, yields, reads the clock, and then deliberately writes to kernel memory —
+at which point the kernel kills it and carries on.
 
-> `IA32_FMASK` must clear `IF`: `syscall` does not disable interrupts by itself,
-> and an interrupt arriving on the user stack before `swapgs` is a root exploit.
-> Validate every user pointer against the user half before dereferencing it —
-> and generalise the one-shot fault interception in `kernel/src/selftest.rs`
-> into a real exception table while doing it.
+The kernel's PML4 grows from 12 table frames to 268, all but a handful of them
+empty on purpose. 63 self-tests, up from 50.
+
+> **`USER` is an AND across the walk, and both mistakes are silent in opposite
+> directions.** Missing on an intermediate, the program faults on its first
+> instruction — loud, and the easy one. Present over a kernel page, ring 3 can
+> reach kernel memory: nothing faults, nothing is corrupted, nothing prints. The
+> non-obvious half is the *upgrade*: two user pages in one 2 MiB region share a
+> page table, and if a supervisor mapping got there first, a create-only walker
+> leaves every user page under it unreachable. The upgrade needs an `invlpg`,
+> which is the easy flush to lose — nothing about the leaf changed, so nothing
+> prompts you to think about the walker's cache.
 >
-> `swapgs` also belongs in `isr_common`, conditional on the saved `cs`; phase 1
-> deliberately left it out because nothing lives in `GS.base` yet. Note that
-> `gdt::reload_segments` zeroes the FS and GS bases as a side effect of writing
-> their selectors, so the per-CPU block must be installed strictly after it.
+> **A security test that cannot fail looks exactly like one that passes.** The
+> first version of the user-page test stayed green with `Entry::table` setting
+> `USER` unconditionally, because `reachable_from_ring3` computes what the CPU
+> computes — the AND *including the leaf* — and a kernel leaf without `USER` is
+> unreachable however permissive the walk above it. The stray bits were
+> invisible to the check that appeared to cover them. They matter because they
+> are the difference between one mistake and two: with clean intermediates, a
+> leaf accidentally mapped `USER` is still unreachable. Injecting the bug now
+> reports 280 of them.
+>
+> **`space: None` has to mean *the kernel's*, not "leave `cr3` alone".** They
+> differ only once something else has changed `cr3` — and then a kernel task
+> keeps running on a process's tree, which works, because the upper half is
+> identical. It works right up until something reads `cr3` and believes the
+> answer, and `AddressSpace::active` does exactly that, so nine paging tests
+> would have been quietly interrogating a process.
+>
+> **Pre-populating all 256 kernel PML4 slots costs a megabyte and buys a
+> structural guarantee.** Copying the kernel's upper half into a process is only
+> sound while that half never changes: phase 6 promised never to *remove* an
+> entry, and nothing promised never to *add* one. Giving every slot a PDPT at
+> boot means a later kernel mapping lands in a table the processes already
+> share. The alternatives — resync on fault, a generation counter — trade the
+> megabyte for a mechanism that has to be right, and the failure they are
+> guarding against names an address that is plainly mapped when you go and look.
+>
+> **The `swapgs` predicate does not have to be right; it has to be symmetric.**
+> Testing the saved `cs` is not the same question as "is `GS.base` ring 3's".
+> Two windows disagree: after `syscall` and before the stub's `swapgs`, `cs` is
+> ring 0 while the base is still ring 3's; after that `swapgs` and before the
+> stack switch, the base is the kernel's while `rsp` is still ring 3's. `FMASK`
+> clearing `IF` shuts maskable interrupts out of both, leaving NMI and `#DF`,
+> which have IST stacks — so what remains is only that they would run on the
+> wrong base. That is harmless for one reason worth maintaining rather than
+> assuming: **nothing reachable from `dispatch` reads `gs:`**. It is a grep. The
+> predicate's actual job is to give the same answer on the way out that it gave
+> on the way in, or the two bases stay exchanged for good.
+>
+> **`test byte ptr [rsp + 24], 3`, not a scratch register.** At that point in an
+> interrupt there is no free register — every one still holds the interrupted
+> code's value, and `entry: all registers survive an interrupt` is the test that
+> says so. Flags are being restored by `iretq` anyway.
+>
+> **DPL 3 in the descriptor is not RPL 3 in the selector.** One says who may use
+> the segment, the other says who is asking, and `iretq` refuses to lower
+> privilege into a `cs` whose RPL claims ring 0. A bare `USER_CODE` in the
+> initial frame is `#GP` with error `0x20` on the very first transition, naming a
+> selector that looks perfectly correct.
+>
+> **Return through `iretq`, not `sysretq`.** Building the syscall frame by hand
+> as a `TrapFrame` costs a few pushes and buys three things: a syscall becomes
+> preemptible with no further thought, there is one return path so the `swapgs`
+> argument covers both entries, and `sysretq`'s hazard disappears — on Intel it
+> `#GP`s in ring 0, on the kernel stack, when `rcx` is non-canonical, and `rcx`
+> there holds a value ring 3 chose.
+>
+> **`copy_nonoverlapping` cannot be used for a user pointer.** It compiles to a
+> call into `memcpy`, which is ordinary code with no entry in the exception
+> table, so a fault inside it is a kernel fault at an address the table has never
+> heard of. Substituting it turns the suite into an unrecovered `#PF` — from the
+> mechanism whose whole purpose was to prevent one. The hand-written loop is a
+> byte at a time and it is the version where the faulting instruction is named.
+>
+> **The wrapping length is the pointer bug that does not fault.** A length near
+> `u64::MAX` added to a legitimate user pointer wraps to a small end address, a
+> wrapped compare calls the range comfortably safe, and the copy walks through
+> the kernel. `checked_add` is one word and it is the difference.
+>
+> **A ring-3 fault must kill the task, not the machine** — and immediately, not
+> eventually: one bad pointer would otherwise end the test run before the
+> terminal `#DF` case ever got to go. Which is also why `init.elf`'s last act is
+> a deliberate write into the kernel's half rather than a clean `exit`. A claim
+> that is never exercised is not a claim.
+>
+> **`.pushsection` beats a runtime resume slot.** The one-shot interception in
+> `selftest` stashed a resume address in a global because a local label is only
+> in scope inside the `asm!` block that defines it — a real constraint, solved at
+> the wrong end. Emitting the table entry *from inside the block* solves it at
+> assembly time, and it is the only version usable for `copy_from_user`, where
+> there is no "before" to arm in. The section has to go *inside* the rodata
+> `PT_LOAD`: outside it, it is a hole in the image mapping, reported by a W^X
+> test some distance from the cause.
+>
+> **Phase 7 found a heap bug that had nothing to do with phase 7.** Loading a
+> program adds a `Box` and a `String` before the tests run, which shifted the
+> free block by eight bytes, and `heap: alignment is honoured` went red.
+> `carve` refused any 16-aligned request against a block starting 8 past a
+> 16-byte boundary, because the gap it would leave is too small to record as a
+> free node — a null pointer against a heap that is 80% empty. It had been
+> passing on the layout it happened to get.
+>
+> **`report::reported` needed a presence bitmask, not value-plus-one.** Ring 3
+> reports syscall return codes, an error is `-1`, and `u64::MAX + 1` is
+> indistinguishable from silence — in exactly the cases the pointer tests are
+> about.
+>
+> **`RUSTFLAGS` replaces; it does not append.** `.cargo/config.toml` scopes the
+> kernel's linker script to `x86_64-unknown-none`, which is also the right target
+> for a ring-3 program — so a `user` crate built the ordinary way is linked into
+> the higher half and comes out with entry `0x0`. The explicit `RUSTFLAGS=` in
+> the recipe has to re-state everything it still wants, including
+> `relocation-model=static`: without it the program links as `ET_DYN` and the
+> ELF parser rejects it, correctly and confusingly.
+>
+> **The parser moved; the placement did not.** The bootloader needs its segments
+> in one contiguous physical block, because the handoff carries a single
+> physical-to-virtual offset. The kernel wants the opposite — scattered frames at
+> contiguous virtual addresses. Those were never the same code and merging them
+> would have been the wrong abstraction dressed as reuse.
+>
+> **`just lint` was only ever linting half the kernel.** Adding the selftest
+> configuration found an unused parameter waiting in it, and every cfg-gated
+> inspection helper since has been kept honest by it.
 
 ## Phase 8 — PS/2 keyboard
 
