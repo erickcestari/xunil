@@ -62,6 +62,10 @@ debug mem="512M": esp
     mkdir -p build
     {{qemu}} -m {{mem}} -s -S -d int,guest_errors,cpu_reset -D build/qemu.log
 
+# Resolve a kernel address from a backtrace to a file and line.
+sym +addresses:
+    addr2line -Cfpe {{kernel_elf}} {{addresses}}
+
 # Attach to a waiting `just debug` with kernel symbols loaded.
 gdb:
     gdb -quiet \

@@ -1,2 +1,37 @@
 pub mod cpu;
+pub mod gdt;
+pub mod idt;
 pub mod port;
+pub mod trap;
+
+use xnuil_boot_info::BootInfo;
+
+use crate::backtrace;
+
+/// Take ownership of the descriptor tables.
+///
+/// Order matters: the IDT's entries name a code selector and IST slots that only
+/// exist once the GDT and TSS are loaded, so a fault between the two would be
+/// taken through a table pointing at nothing.
+///
+/// Interrupts stay disabled. There is no interrupt controller until phase 5, and
+/// enabling them now would only let the firmware's leftover PIC state deliver
+/// something at a vector nothing is ready for.
+///
+/// # Safety
+/// Call once, from `kmain`, before anything can fault.
+pub unsafe fn init(boot_info: &BootInfo) {
+    unsafe {
+        // Register the stacks a backtrace is allowed to walk before installing
+        // the handler that walks them.
+        let (stack_low, stack_high) = boot_info.kernel_stack_range();
+        backtrace::register_stack(stack_low, stack_high);
+        let (df_low, df_high) = gdt::double_fault_stack_range();
+        backtrace::register_stack(df_low, df_high);
+        let (nmi_low, nmi_high) = gdt::nmi_stack_range();
+        backtrace::register_stack(nmi_low, nmi_high);
+
+        gdt::init(boot_info.kernel_stack_top);
+        idt::init();
+    }
+}

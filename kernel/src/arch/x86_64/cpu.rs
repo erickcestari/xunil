@@ -76,3 +76,82 @@ unsafe fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
     }
     (eax, ebx, ecx, edx)
 }
+
+read_control_register!(read_cr2, "cr2");
+
+pub fn read_rflags() -> u64 {
+    let value: u64;
+    unsafe {
+        core::arch::asm!("pushfq; pop {}", out(reg) value, options(nomem, preserves_flags));
+    }
+    value
+}
+
+macro_rules! read_segment_register {
+    ($name:ident, $reg:literal) => {
+        pub fn $name() -> u16 {
+            let value: u16;
+            unsafe {
+                core::arch::asm!(
+                    concat!("mov {0:x}, ", $reg),
+                    out(reg) value,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            value
+        }
+    };
+}
+
+read_segment_register!(read_cs, "cs");
+read_segment_register!(read_ss, "ss");
+
+/// The operand of `lgdt` / `lidt` / `sgdt` / `sidt`: a 16-bit limit followed
+/// immediately by a 64-bit base, with no padding between them.
+#[repr(C, packed)]
+pub struct DescriptorTablePointer {
+    pub limit: u16,
+    pub base: u64,
+}
+
+const _: () = assert!(size_of::<DescriptorTablePointer>() == 10);
+
+impl DescriptorTablePointer {
+    /// `limit` is the size of the table in bytes *minus one*, which is why this
+    /// takes the size and does the subtraction in one place.
+    pub const fn new(base: u64, size: usize) -> Self {
+        Self {
+            limit: (size - 1) as u16,
+            base,
+        }
+    }
+}
+
+/// # Safety
+/// `pointer` must describe a well-formed GDT that stays alive and unmodified
+/// for as long as the CPU is using it.
+pub unsafe fn lgdt(pointer: &DescriptorTablePointer) {
+    unsafe {
+        core::arch::asm!("lgdt [{}]", in(reg) pointer, options(readonly, nostack, preserves_flags));
+    }
+}
+
+/// # Safety
+/// `pointer` must describe a well-formed IDT that stays alive and unmodified
+/// for as long as the CPU is using it.
+pub unsafe fn lidt(pointer: &DescriptorTablePointer) {
+    unsafe {
+        core::arch::asm!("lidt [{}]", in(reg) pointer, options(readonly, nostack, preserves_flags));
+    }
+}
+
+/// Load the task register.
+///
+/// # Safety
+/// `selector` must index a present, available 64-bit TSS descriptor in the
+/// currently loaded GDT.
+pub unsafe fn ltr(selector: u16) {
+    unsafe {
+        core::arch::asm!("ltr {0:x}", in(reg) selector, options(nostack, preserves_flags));
+    }
+}

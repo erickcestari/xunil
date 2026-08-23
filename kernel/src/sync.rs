@@ -1,6 +1,6 @@
-//! A spinlock, built on nothing but `core`.
+//! Shared-state primitives, built on nothing but `core`.
 //!
-//! Deliberately minimal and deliberately not reentrant. Phase 5 introduces
+//! [`SpinLock`] is deliberately minimal and deliberately not reentrant. Phase 5 introduces
 //! interrupts, at which point taking one of these in a handler while the same
 //! lock is held by the interrupted code deadlocks. The fix then is an
 //! interrupt-disabling guard; until interrupts exist there is nothing to guard
@@ -84,5 +84,39 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
+/// A `static` the hardware needs at a fixed address.
+///
+/// The GDT and IDT cannot live behind a [`SpinLock`]: `lgdt` and `lidt` take a
+/// pointer that the CPU keeps referring to long after any guard would have been
+/// dropped, and the tables are then read by hardware on every fault. They are
+/// written exactly once during boot and never again, which is an invariant no
+/// lock can express — so this is the honest wrapper: shared mutable state whose
+/// discipline is documented rather than enforced.
+pub struct Global<T> {
+    value: UnsafeCell<T>,
+}
+
+unsafe impl<T> Sync for Global<T> {}
+
+impl<T> Global<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    pub const fn get(&self) -> *mut T {
+        self.value.get()
+    }
+
+    /// # Safety
+    /// The caller must ensure no other reference to the contents exists. In
+    /// practice: only during single-threaded, interrupts-off initialisation.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn get_mut(&self) -> &mut T {
+        unsafe { &mut *self.value.get() }
     }
 }
