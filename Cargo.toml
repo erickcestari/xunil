@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["boot", "boot_info", "kernel"]
+members = ["boot", "boot_info", "elf", "kernel"]
 # `boot` is built for x86_64-unknown-uefi and `kernel` for x86_64-unknown-none,
 # but .cargo/config.toml can only name one default target. Leaving the
 # bootloader out of the default set stops a bare `cargo build` from linking it
 # with the kernel's ELF linker script and calling the result a success. The
 # justfile builds it explicitly with the right target.
-default-members = ["boot_info", "kernel"]
+default-members = ["boot_info", "elf", "kernel"]
 
 [workspace.package]
 version = "0.1.0"

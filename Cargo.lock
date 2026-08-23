@@ -14,8 +14,13 @@ name = "xnuil-boot"
 version = "0.1.0"
 dependencies = [
  "xnuil-boot-info",
+ "xnuil-elf",
 ]
 
 [[package]]
 name = "xnuil-boot-info"
+version = "0.1.0"
+
+[[package]]
+name = "xnuil-elf"
 version = "0.1.0"

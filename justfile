@@ -154,6 +154,7 @@ fmt:
 
 lint:
     cargo clippy --release -p xnuil -- -D warnings
+    cargo clippy --release -p xnuil-elf -- -D warnings
     cargo clippy --release -p xnuil-boot --target {{boot_target}} -- -D warnings
 
 # A real FAT-formatted disk image, for booting physical hardware.

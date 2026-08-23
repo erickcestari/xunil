@@ -10,3 +10,4 @@ path = "src/main.rs"
 
 [dependencies]
 xnuil-boot-info = { path = "../boot_info" }
+xnuil-elf = { path = "../elf" }
