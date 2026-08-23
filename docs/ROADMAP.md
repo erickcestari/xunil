@@ -51,7 +51,9 @@ frames, always zeroed. 16 KiB of metadata for a 512 MiB machine.
 > permanently invalid) and the bitmap's own frames.
 >
 > `Bootloader` and `PageTables` are 44 MiB of perfectly good RAM that stays
-> reserved: the page tables we are running on are in it. Phase 3 reclaims them.
+> reserved: the page tables we are running on are in it. Phase 3 reclaims them,
+> and `is_free` is how it proves it did — a question a free list cannot answer
+> about a specific frame without a scan.
 
 Correction to what this file used to say: the IST stacks should *not* move onto
 the allocator. They have to exist before anything can fault, which means before
@@ -60,18 +62,73 @@ the allocator exists, and `memory::init` deliberately runs after
 triple fault. They stay `.bss` statics for the boot CPU; secondary CPUs get
 allocated ones when SMP arrives and the allocator is long since trusted.
 
-## Phase 3 — paging ownership
+## Phase 3 — paging ownership ✅
 
-A mapper over the direct map: `map` / `unmap` / `translate`, real W^X, guard
-pages, 4 KiB splitting of 2 MiB entries. Then **drop the identity map**, and
-reclaim `Bootloader` and `PageTables` — `memory::is_free` is how you check the
-reclaim actually landed, which is why phase 2 chose a bitmap over a free list.
+The kernel writes its own page tables and moves onto them. A mapper over the
+direct map — `translate` / `map` / `map_large` / `protect` / `unmap`, and
+splitting a 2 MiB leaf into 512 4 KiB entries — then a fresh PML4 built from
+allocator frames with **no identity map**, a pre-flight check, one `mov cr3`,
+and 44.5 MiB of `Bootloader` and `PageTables` back on the pile. Free memory goes
+from 460 MiB to 505 MiB. The framebuffer becomes write-combining through the
+PAT, and the kernel's own text stops being writable through its direct-map
+alias.
 
-> Unmapping the identity map is the first change that can kill the kernel with
-> no output at all. Prove every access has moved to the direct map first.
-> Framebuffer pages are currently uncacheable because that was cheap; this is
-> where they become write-combining via the PAT, which is worth roughly an order
-> of magnitude on `clear()`.
+> The pre-flight is the phase. Every range the kernel cannot survive losing —
+> the three image sections, the stack, the exact `rsp` we are standing on,
+> `BootInfo`, the region array, the frame bitmap, the framebuffer and the new
+> PML4 seen through its own direct map — is translated through *both* trees and
+> required to agree, and the guard page is required to resolve to nothing.
+> Comparing against the live tables rather than against written-down
+> expectations means there is nothing to keep up to date, and it is also the
+> proof that dropping the identity map is safe: every entry is a higher-half
+> address, so if they all still resolve, nothing that mattered was reaching
+> memory through a low one. Without it a missing mapping is a triple fault on
+> the next instruction fetch — no output, and under `-no-reboot` an exit status
+> of 0 that the harness can only call "qemu exited 0". Build and switch landed
+> in one commit and drop-the-identity-map in the next, so a machine that went
+> quiet would have had one commit to bisect against.
+>
+> Bit 63 is *reserved*, not "no execute", until `EFER.NXE` is set. The
+> bootloader sets it only behind its own CPUID check and keeps the answer
+> private, so the kernel re-derives rather than inherits: get this wrong and
+> every access faults, including the page-fault handler's own instruction fetch.
+>
+> Bit 7 is `PS` in a page directory and `PAT` in a page table. A
+> write-combining 4 KiB page therefore has bit 7 set, and a level-blind
+> `is_huge()` would read it as a 2 MiB page and mask the address wrong — a bug
+> that only appears once the PAT lands, several commits after the walker looked
+> finished. `Level` has no `Pt` variant, so the question cannot be asked.
+>
+> `Flags` is positive: `EXECUTABLE`, not `NO_EXECUTE`. A forgotten flag then
+> gives a read-only, non-executable page instead of an executable one. Real W^X
+> is more than the image split the bootloader already did — the identity map was
+> writable *and* executable over every byte of RAM, and even after dropping it
+> the kernel's text was still writable through the direct map. An alias makes
+> permissions decorative.
+>
+> `MT_BOOT_INFO` was classified as `Bootloader`, and `reclaim` iterates the very
+> region array it would have been freeing. Releasing a frame does not zero it,
+> so the loop survives and the corruption arrives later, from an unrelated
+> `alloc`. `MemoryKind::BootInfo` and `BOOT_VERSION = 3` exist for that one bug;
+> those frames come back in phase 4, once there is a heap to copy the map into.
+>
+> `mov cr3` and `invlpg` must not carry `options(nomem)`, unlike the
+> control-register reads the macro above them generates. And the console is the
+> fault reporter while half of it is now a mapping: a fault inside a framebuffer
+> write leaves the console lock held, `report`'s first `println!` spins on it
+> forever, and taking it by force is only half a fix — the reporter then writes
+> to the same broken framebuffer and recurses into a triple fault. It switches
+> the framebuffer off when it notices it faulted while reporting. Serial is port
+> I/O and cannot page fault.
+>
+> Write-combining is **not** the order-of-magnitude win this file used to claim.
+> Measured under KVM, `clear()` costs ~339k cycles WC against ~354k UC — about
+> 4%. QEMU's framebuffer is host RAM, so there is nothing for a write-combining
+> buffer to save; the win is real on hardware where the framebuffer is a PCIe
+> BAR and every uncached write is a round trip to the device. It does nothing
+> for `scroll()` either way, which `copy_within`s and therefore *reads*: WC
+> reads are as uncached as UC ones. The fix for scrolling is a back buffer in
+> RAM, which wants phase 4.
 
 ## Phase 4 — kernel heap
 
@@ -79,6 +136,11 @@ Bump allocator, then a free-list, behind `GlobalAlloc`. `extern crate alloc`
 becomes usable.
 
 > Everything after this gets `Vec` and `Box`. Nothing before it should.
+
+Wants: `unmap` to free intermediate tables once they empty, which needs a use
+count per table and nothing yet unmaps enough to care. Copying the memory map
+into a `Vec` so `MemoryKind::BootInfo` becomes reclaimable too. And a
+framebuffer back buffer in RAM, so scrolling stops reading over the bus.
 
 ## Phase 5 — interrupts and time
 

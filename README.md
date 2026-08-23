@@ -10,11 +10,12 @@ either binary links against.
 $ just run-kvm
 ```
 
-## What exists today (phase 2)
+## What exists today (phase 3)
 
-A UEFI application boots, loads the kernel off the ESP, builds page tables, and
-enters a higher-half kernel that owns its own descriptor tables and reports what
-it was handed:
+A UEFI application boots, loads the kernel off the ESP, and enters a higher-half
+kernel that then takes over completely: its own descriptor tables, its own
+frame allocator, and its own page tables. By the time it halts, nothing the
+bootloader built is still in use and its 44.5 MiB is back on the pile:
 
 ```
 xnuil bootloader (serial loopback ok)
@@ -35,18 +36,38 @@ xnuil bootloader (serial loopback ok)
 
 frame allocator
   bitmap        0x0000000001780000  16.0 KiB (4 frames)
-  frames        130757 total, 117868 free, 12889 used
-  covering      510.7 MiB, 460.4 MiB allocatable
-  round trip    0x0000000000100000 taken=true zeroed=true returned=true
+  frames        130757 total, 129218 free, 1539 used
+  covering      510.7 MiB, 504.7 MiB allocatable
+  reclaimed      44.5 MiB from the bootloader and its page tables
+  round trip    0x000000000010e000 taken=true zeroed=true returned=true
+
+address space
+  pml4          0x0000000000100000 cr3 0x0000000000100000 (14 table frames)
+  features      nx yes  pat yes
+  .text         0xffffffff80000000 -> 0x000000001dca0000 r-x-- WriteBack 4 KiB
+  .rodata       0xffffffff80008000 -> 0x000000001dca8000 r---- WriteBack 4 KiB
+  .data         0xffffffff8000c000 -> 0x000000001dcac000 rw--- WriteBack 4 KiB
+  stack         0xffffffff7fff0000 -> 0x000000001dc90000 rw--- WriteBack 4 KiB
+  guard         0xffffffff7ffef000 unmapped
+  direct map    0xffff800000000000 -> 0x0000000000000000 rw--- WriteBack 2 MiB
+  framebuffer   0xffff800080000000 -> 0x0000000080000000 rw--- WriteCombining 4 KiB
+  identity      0x000000001dca0000 unmapped
+  image alias   0xffff80001dca0000 -> 0x000000001dca0000 r---- WriteBack 4 KiB
+  round trip    0xffffff0000000000 -> Frame(0x000000000010e000) wrote=true protected=true unmapped=true
 
 descriptor tables
   cs 0x0008   ss 0x0010   rflags 0x00000082
   idt 256 vectors; int3 taken and returned (0 -> 1)
 
-phase 2 complete: halting.
+phase 3 complete: halting.
 ```
 
-Everything goes to COM1 *and* to a framebuffer text console.
+Everything goes to COM1 *and* to a framebuffer text console. That table is read
+back out of the page tables rather than restated from the handoff, so when the
+two disagree it is visible: `identity ... unmapped` is the low mapping the
+bootloader left behind and the kernel took away, and `image alias` is the
+kernel's own text seen through the direct map, read-only so that the
+permissions on the line above it are not decorative.
 
 A fault is now a report rather than a reboot:
 
@@ -73,7 +94,7 @@ backtrace:
 |---|---|---|
 | `boot_info/` | The `#[repr(C)]` handoff ABI. Compiled into both binaries, so it cannot drift. | any |
 | `boot/` | UEFI application: our own protocol bindings, ELF loader, page-table builder. | `x86_64-unknown-uefi` |
-| `kernel/` | The kernel: descriptor tables, trap entry, frame allocator, console, serial, spinlock. | `x86_64-unknown-none` |
+| `kernel/` | The kernel: descriptor tables, trap entry, frame allocator, page tables, console, serial, spinlock. | `x86_64-unknown-none` |
 
 The bootloader's `src/uefi/` is the interesting part: `EFI_BOOT_SERVICES`,
 `EFI_SYSTEM_TABLE`, GOP and the file protocols, declared field by field with
@@ -135,19 +156,30 @@ kmain (kernel/)
    |-- serial + framebuffer console
    |-- our own GDT, a TSS with IST stacks, a 256-entry IDT
    |-- a frame allocator over the usable regions   <- after the IDT, so a bug
-   `-- report CPU, handoff, memory and tables         in it faults rather than
-                                                      triple-faulting
+   |-- our own page tables:                           in it faults rather than
+   |      direct map 0xffff800000000000  2 MiB        triple-faulting
+   |      kernel     0xffffffff80000000  4 KiB, W^X from the linker's sections
+   |      stack      just below it, guard page intact
+   |      no identity map                         <- checked, then mov cr3
+   |-- free the bootloader's 44.5 MiB
+   `-- report CPU, handoff, memory, frames and mappings
 ```
 
-Two details in there are load-bearing and easy to get wrong:
+Three details in there are load-bearing and easy to get wrong:
 
-- **The identity map is not NX.** The instruction after `mov cr3` is still
-  bootloader code running at a low, firmware-chosen address. Mark that mapping
-  no-execute, or drop it entirely, and the CPU triple-faults on the next fetch.
-- **`&BootInfo` is a direct-map pointer, not a physical one.** The kernel unmaps
-  the identity map in a later phase, and a low pointer would fault the moment it
-  does. Everything handed across — the region array, the framebuffer — is
+- **The bootloader's identity map is not NX.** The instruction after its
+  `mov cr3` is still bootloader code running at a low, firmware-chosen address.
+  Mark that mapping no-execute, or drop it there, and the CPU triple-faults on
+  the next fetch. The *kernel* has no such problem and builds no identity map:
+  it has run entirely in the higher half since its first instruction.
+- **`&BootInfo` is a direct-map pointer, not a physical one.** This is why. The
+  kernel drops the identity map, and a low pointer faults the moment it does.
+  Everything handed across — the region array, the framebuffer — is
   `phys + 0xffff800000000000`.
+- **Switching `cr3` is checked before it is done.** Every range the kernel
+  cannot survive losing is translated through the old tables and the new ones
+  and required to agree. A missing mapping is otherwise a triple fault on the
+  next instruction fetch: no message, no backtrace, and an exit status of 0.
 
 ## Build and run
 
@@ -172,9 +204,10 @@ directory through QEMU's `vvfat` driver instead.
 
 ## Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md). Next up: the kernel takes over paging —
-its own mapper, real W^X, and dropping the identity map the bootloader left
-behind.
+See [docs/ROADMAP.md](docs/ROADMAP.md). Next up: a kernel heap behind
+`GlobalAlloc`, so `Vec` and `Box` become usable — and so the memory map can be
+copied somewhere of the kernel's own and the last of the bootloader's memory
+reclaimed with it.
 
 ## Third-party content
 

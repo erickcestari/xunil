@@ -1,10 +1,11 @@
 //! xnuil: an x86-64 teaching kernel.
 //!
-//! Entered by our own UEFI bootloader, already in long mode, already in the
-//! higher half, and already on page tables the bootloader built for us. Phase 0
-//! proved that handoff worked; phase 1 takes ownership of the descriptor tables
-//! so a mistake produces a register dump instead of a reboot. Allocators and a
-//! scheduler land on top of that.
+//! Entered by our own UEFI bootloader, already in long mode and already in the
+//! higher half. Phase 0 proved that handoff worked; phase 1 took ownership of
+//! the descriptor tables, so a mistake produces a register dump instead of a
+//! reboot; phase 2 the physical frames; phase 3 the page tables themselves, at
+//! which point nothing the bootloader built is still in use and its memory goes
+//! back on the pile. A heap and a scheduler land on top of that.
 
 #![no_std]
 #![no_main]
@@ -83,7 +84,7 @@ extern "sysv64" fn kmain(boot_info: &'static BootInfo) -> ! {
     {
         println!();
         console::set_color(Color::YELLOW);
-        println!("phase 2 complete: halting.");
+        println!("phase 3 complete: halting.");
         console::set_color(Color::WHITE);
 
         cpu::halt_forever()

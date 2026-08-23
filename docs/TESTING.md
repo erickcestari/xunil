@@ -146,14 +146,32 @@ $ just test
   [ ok ] frames: allocations are writable
   [ ok ] frames: 1024 allocations are distinct
   [ ok ] frames: nothing reserved is handed out
+  [ ok ] paging: each section kept its permissions
+  [ ok ] paging: no page of the image is both writable and executable
+  [ ok ] paging: the image translates to its physical base
+  [ ok ] paging: the stack sits above an unmapped guard page
+  [ ok ] paging: the direct map translates to itself
+  [ ok ] paging: the identity map is gone
+  [ ok ] paging: the image alias in the direct map is read-only
+  [ ok ] paging: map, write, unmap, fault
+  [ ok ] paging: splitting 2 MiB keeps the neighbours
+  [ ok ] paging: the framebuffer is write-combining
+  [ ok ] frames: the bootloader's memory came back
+  [ ok ] frames: the handoff survived the reclaim
   [ .. ] #DF: stack overflow lands on IST1
   [ ok ] #DF: stack overflow lands on IST1
 
-  11 passed, 0 failed
+  23 passed, 0 failed
   PASS
 $ echo $?
 0
 ```
+
+The first five `paging:` cases were written one commit *before* the kernel built
+an address space of its own, so they ran against the bootloader's tables first.
+That is worth copying: they tested the walker against tables somebody else
+wrote, and then became regression tests for the switch — a mapping that quietly
+changed meaning when the kernel took over would have turned one of them red.
 
 The kernel is built with `--features selftest`, which swaps the boot report's
 tail for the fault tests, and reports through QEMU's debug-exit device
@@ -221,6 +239,25 @@ $ just test
 
 Whenever a test is added here, delete the code it covers and confirm it goes
 red. A test that has never failed has not been tested.
+
+The phase 3 cases were each checked this way, and one of them is worth
+repeating because the bug is so easy to write. Delete the `invlpg` from
+`AddressSpace::unmap` and `paging: map, write, unmap, fault` reports:
+
+```
+       wrote=true aliased=true returned=true gone=true fault=false
+  [FAIL] paging: map, write, unmap, fault
+```
+
+Everything up to the last step passes. The entry really was cleared, and
+`translate` really does say the page is gone — the stale TLB entry is simply
+still answering. Only touching the address catches it.
+
+The others: mapping the kernel image `PRESENT|WRITABLE` in the bootloader turns
+two permission cases red and names the pages; extending the stack mapping one
+page down turns the guard case red; adding `MemoryKind::BootInfo` to the reclaim
+list turns `frames: the handoff survived the reclaim` red; skipping the reclaim
+turns `frames: the bootloader's memory came back` red.
 
 ## Reading a backtrace
 

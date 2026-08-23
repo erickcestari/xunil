@@ -12,6 +12,6 @@ path = "src/main.rs"
 xnuil-boot-info = { path = "../boot_info" }
 
 [features]
-# Run the phase 1 fault tests instead of the boot report, and report the result
+# Run the self-tests instead of the boot report's tail, and report the result
 # through QEMU's debug-exit device. Driven by `just test`.
 selftest = []

@@ -1,11 +1,13 @@
-//! Phase 1 self-tests, run instead of the boot report when built with
+//! The self-tests, run instead of the boot report's tail when built with
 //! `--features selftest`.
 //!
 //! Every case here checks something that is otherwise invisible: that a gate was
 //! actually taken, that the entry stub really restores all fifteen registers,
-//! that `cr2` holds the address we faulted on, and that `#DF` ran on its own
-//! stack rather than surviving by luck. The result is an exit status, so
-//! `just test` either passes or does not, with no serial output to read.
+//! that `cr2` holds the address we faulted on, that `#DF` ran on its own stack
+//! rather than surviving by luck, that a frame handed out twice would be
+//! noticed, and that the address space says what the boot report claims it
+//! says. The result is an exit status, so `just test` either passes or does
+//! not, with no serial output to read.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
