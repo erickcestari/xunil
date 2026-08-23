@@ -20,6 +20,7 @@ use crate::layout;
 use crate::machine::Machine;
 use crate::memory::table::{Caching, Flags};
 use crate::memory::{self, Frame, Page, VirtAddr};
+use crate::sched;
 use crate::time;
 use crate::{print, println};
 
@@ -256,6 +257,28 @@ pub fn clock_round_trip() {
         "  round trip    slept {:?} for a requested {NAP:?}, {} ticks",
         time::uptime() - before,
         time::ticks() - ticks_before,
+    );
+}
+
+/// The scheduler, and a switch performed on purpose to prove it works.
+///
+/// The same idiom as the frame round trip and the `int3`: a boot that prints a
+/// scheduler should have proved that switching happens, not merely that a run
+/// queue exists.
+pub fn tasks() {
+    let before = sched::census().2;
+    let started = cpu::rdtsc();
+    sched::yield_now();
+    let cycles = cpu::rdtsc() - started;
+    let (total, runnable, switches) = sched::census();
+
+    println!();
+    println!("tasks");
+    println!("  current       {:?}", sched::current_id());
+    println!("  tasks         {total} total, {runnable} runnable");
+    println!(
+        "  round trip    {} switches across one yield, {cycles} cycles",
+        switches - before,
     );
 }
 

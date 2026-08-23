@@ -211,23 +211,24 @@ pub unsafe fn init() -> Source {
 /// timestamp counter says enough time has passed, so it is unaffected by
 /// however many ticks were missed while something held interrupts off.
 ///
-/// It spins rather than halting, and that is deliberate.
+/// It yields rather than halting, which is the phase 6 version of a decision
+/// phase 5 made the other way.
 ///
-/// `hlt` is the obvious thing here and it is a trap at this point in the
-/// kernel's life: it waits for an interrupt, and the most likely bug this phase
-/// can have is one that stops interrupts arriving. Deleting the tick handler's
-/// end-of-interrupt is enough -- the in-service bit stays set, exactly one timer
-/// interrupt is ever delivered, and a `sleep` that halts never returns. Tried:
-/// the suite went from failing in half a minute to dying at the harness timeout
-/// and reporting "the kernel never reported", which is the least useful thing
-/// it could have said.
+/// Phase 5 had it spin, because `hlt` waits for an interrupt and the bug most
+/// likely at the time was one that stopped interrupts arriving -- a `sleep`
+/// that halts then never returns, and the suite dies at the harness timeout
+/// reporting "the kernel never reported" instead of naming a case. There is now
+/// somewhere better to put the time than a spin loop, so the wait goes to
+/// whoever else is runnable.
 ///
-/// Spinning costs power nobody is paying for yet, and it returns. Phase 6 gives
-/// this an idle task with somewhere to yield to, which is when halting becomes
-/// the right answer.
+/// It still does not halt, and it still returns on a timestamp-counter
+/// deadline. Both matter: the deadline means a dead timer costs accuracy rather
+/// than liveness, and yielding to a scheduler that has nothing else to run is a
+/// spin again rather than a stop. Only the idle task halts, and only after it
+/// has watched the tick advance at least once.
 pub fn sleep(duration: Duration) {
     let deadline = uptime() + duration;
     while uptime() < deadline {
-        core::hint::spin_loop();
+        crate::sched::yield_now();
     }
 }

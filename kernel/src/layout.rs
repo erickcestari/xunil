@@ -26,6 +26,29 @@ use crate::memory::VirtAddr;
 pub const HEAP_BASE: VirtAddr = VirtAddr::new(0xffff_c000_0000_0000);
 pub const HEAP_SIZE: usize = 16 * 1024 * 1024;
 
+/// Where task kernel stacks live.
+///
+/// PML4 slot 416, a long way from the heap's 384 and the scratch page's 510, so
+/// a stack pointer that has run past its own guard lands in unmapped space
+/// rather than in heap metadata. Stacks sit at `TASK_STACKS + id * STRIDE`, so
+/// the `cr2` in a fault dump names the task by arithmetic.
+///
+/// 64 KiB each, matching the boot stack rather than the 16 KiB IST stacks, and
+/// the difference in reasoning is the point. An IST stack only has to hold a
+/// register dump and a backtrace taken on a stack that is already known bad.
+/// A task stack has to hold everything the task does *and* be able to take a
+/// page fault and report it -- fifteen lines of formatted output through the
+/// console, a backtrace, possibly a scroll -- because `idt::ist_for` gives an
+/// interrupt stack to `#DF` and NMI and to nothing else.
+///
+/// The stride includes one unmapped page below each stack. That guard is not
+/// decoration: the timer runs on the interrupted task's own stack, so a task
+/// that overflows does it inside an interrupt frame, and the guard is what
+/// turns that into the `#DF` on IST1 that phase 1 built and still tests.
+pub const TASK_STACKS: VirtAddr = VirtAddr::new(0xffff_d000_0000_0000);
+pub const TASK_STACK_SIZE: usize = 64 * 1024;
+pub const TASK_STACK_STRIDE: usize = TASK_STACK_SIZE + 4096;
+
 /// A slice of address space nothing else claims, for mapping something
 /// temporarily and proving it worked.
 ///

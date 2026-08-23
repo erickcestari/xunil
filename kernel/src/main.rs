@@ -27,10 +27,12 @@ mod layout;
 mod machine;
 mod memory;
 mod report;
+mod sched;
 #[cfg(feature = "selftest")]
 #[macro_use]
 mod selftest;
 mod sync;
+mod task;
 mod time;
 
 use xnuil_boot_info::BootInfo;
@@ -150,6 +152,14 @@ fn run(machine: Machine) -> ! {
     if timer != time::Source::None {
         unsafe { cpu::enable_interrupts() };
         report::clock_round_trip();
+
+        // The boot context adopts itself as task 0 rather than being
+        // special-cased: its saved `rsp` is meaningless until something
+        // switches away from it, which is exactly when `switch_to` writes it.
+        // So there is no "task zero is different" branch in the scheduler.
+        unsafe { sched::init(machine.kernel_stack_range()) };
+        sched::spawn("idle", sched::idle, 0).expect("could not spawn the idle task");
+        report::tasks();
     } else {
         println!("xnuil: no usable timer; leaving interrupts off");
     }
@@ -161,10 +171,13 @@ fn run(machine: Machine) -> ! {
     {
         println!();
         console::set_color(Color::YELLOW);
-        println!("phase 5 complete: halting.");
+        println!("phase 6 complete: task 0 is leaving, the scheduler has it.");
         console::set_color(Color::WHITE);
 
-        cpu::halt_forever()
+        // Not `halt_forever`. The machine now idles rather than stopping: the
+        // idle task halts, the timer wakes it, and finding nothing to do it
+        // halts again.
+        sched::exit()
     }
 }
 

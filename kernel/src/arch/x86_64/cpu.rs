@@ -37,6 +37,14 @@ pub unsafe fn enable_interrupts() {
     unsafe { core::arch::asm!("sti", options(nostack)) };
 }
 
+/// Halt until the next interrupt.
+///
+/// The one halt that does not clear `IF` first, because clearing it would leave
+/// nothing able to wake the CPU again.
+pub fn halt() {
+    unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
+}
+
 pub fn interrupts_enabled() -> bool {
     read_rflags() & RFLAGS_IF != 0
 }

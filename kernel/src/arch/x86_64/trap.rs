@@ -216,7 +216,18 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
         DOUBLE_FAULT => double_fault(frame),
         vector if vector < 32 => fatal(frame),
 
-        vector if vector == super::apic::TIMER_VECTOR as usize => unsafe { crate::time::on_tick() },
+        vector if vector == super::apic::TIMER_VECTOR as usize => unsafe {
+            // Acknowledge first, switch second, and never the other way round.
+            // `switch_to` does not return for a whole scheduling round, so an
+            // end-of-interrupt placed after it would simply never happen: the
+            // in-service bit would stay set, the processor priority would stay
+            // raised, and no further timer interrupt would be delivered.
+            // Preemption would work exactly once and the next task would run
+            // forever -- with `uptime` still advancing while `ticks` stood
+            // still, which is the symptom phase 5 built two clocks to show.
+            crate::time::on_tick();
+            crate::sched::preempt();
+        },
 
         // A spurious interrupt sets no in-service bit and raises no priority,
         // so it must *not* be acknowledged: an end-of-interrupt here would
