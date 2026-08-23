@@ -64,6 +64,26 @@ pub unsafe fn init_features() {
 /// the PAT bit that no entry sets by accident.
 const PAT_LAYOUT: u64 = 0x0007_0401_0007_0406;
 
+/// Assert that a `USER` mapping is being made in the lower half.
+///
+/// An internal invariant rather than a boundary check: every caller is kernel
+/// code with a compile-time-known intent, so a violation is a bug in this
+/// kernel and not bad input. It gets an assertion rather than a `MapError`
+/// because there is no sensible way for a caller to handle it, and because of
+/// what the failure looks like otherwise -- a `USER` leaf in the kernel's half
+/// does not fault, does not corrupt anything, and does not print. It just means
+/// ring 3 can read kernel memory, and nothing anywhere says so.
+///
+/// Only this direction. A lower-half mapping *without* `USER` is legal and
+/// currently unused; if it were ever wrong, the program would fault on its
+/// first instruction, which needs no assertion to notice.
+fn check_user_half(addr: VirtAddr, flags: Flags) {
+    assert!(
+        !flags.contains(Flags::USER) || addr.pml4_index() < crate::layout::KERNEL_PML4_START,
+        "USER mapping at {addr:?}, which is in the kernel's half of the address space",
+    );
+}
+
 /// Reject an address the CPU would reject before the walk even started.
 ///
 /// Worth checking rather than leaving to the hardware: the index helpers mask
@@ -214,7 +234,8 @@ impl AddressSpace {
         caching: Caching,
     ) -> Result<(), MapError> {
         let addr = page.start();
-        let pt = unsafe { self.page_table_for(page)? };
+        check_user_half(addr, flags);
+        let pt = unsafe { self.page_table_for(page, flags.contains(Flags::USER))? };
         let index = addr.pt_index();
         if table(pt).get(index).is_present() {
             return Err(MapError::AlreadyMapped(page));
@@ -243,6 +264,7 @@ impl AddressSpace {
     ) -> Result<(), MapError> {
         let addr = page.start();
         check_canonical(addr)?;
+        check_user_half(addr, flags);
         let large = PageSize::Size2MiB.bytes();
         if !addr.as_u64().is_multiple_of(large) {
             return Err(MapError::Misaligned(addr.as_u64()));
@@ -251,8 +273,9 @@ impl AddressSpace {
             return Err(MapError::Misaligned(frame.start().as_u64()));
         }
 
-        let pdpt = self.next_table(self.root, addr.pml4_index(), Level::Pml4, page)?;
-        let pd = self.next_table(pdpt, addr.pdpt_index(), Level::Pdpt, page)?;
+        let user = flags.contains(Flags::USER);
+        let pdpt = self.next_table(self.root, addr.pml4_index(), Level::Pml4, page, user)?;
+        let pd = self.next_table(pdpt, addr.pdpt_index(), Level::Pdpt, page, user)?;
         let index = addr.pd_index();
         if table(pd).get(index).is_present() {
             return Err(MapError::AlreadyMapped(page));
@@ -306,10 +329,12 @@ impl AddressSpace {
             return Err(MapError::NotMapped(page));
         }
 
+        check_user_half(page.start(), flags);
+
         // Splits if the page is currently covered by a 2 MiB leaf, so the entry
         // read back below is the 4 KiB one and its frame is this page's, not
         // the 2 MiB base `translate` would have reported.
-        let pt = unsafe { self.page_table_for(page)? };
+        let pt = unsafe { self.page_table_for(page, flags.contains(Flags::USER))? };
         let index = page.start().pt_index();
         let entry = table(pt).get(index);
         if !entry.is_present() {
@@ -467,8 +492,11 @@ impl AddressSpace {
     /// range means exactly what it meant before.
     unsafe fn split(&mut self, page: Page) -> Result<(), MapError> {
         let addr = page.start();
-        let pdpt = self.next_table(self.root, addr.pml4_index(), Level::Pml4, page)?;
-        let pd = self.next_table(pdpt, addr.pdpt_index(), Level::Pdpt, page)?;
+        // Whatever the 2 MiB leaf was reachable from, its 512 replacements are
+        // reachable from too: this changes the granularity, not the meaning.
+        let user = table(self.root).get(addr.pml4_index()).is_user();
+        let pdpt = self.next_table(self.root, addr.pml4_index(), Level::Pml4, page, user)?;
+        let pd = self.next_table(pdpt, addr.pdpt_index(), Level::Pdpt, page, user)?;
 
         let index = addr.pd_index();
         let leaf = table(pd).get(index);
@@ -500,7 +528,7 @@ impl AddressSpace {
         // One aligned store swaps the leaf for a table pointer, so the range is
         // never unmapped even for an instant. That is what makes this safe to
         // do to the address space we are running on.
-        table(pd).set(index, Entry::table(frame));
+        table(pd).set(index, Entry::table(frame, flags.contains(Flags::USER)));
         self.tables += 1;
 
         // The TLB may still hold the 2 MiB entry. Invalidating all 512 is
@@ -517,29 +545,37 @@ impl AddressSpace {
     ///
     /// # Safety
     /// As [`map`](Self::map).
-    unsafe fn page_table_for(&mut self, page: Page) -> Result<Frame, MapError> {
+    unsafe fn page_table_for(&mut self, page: Page, user: bool) -> Result<Frame, MapError> {
         let addr = page.start();
         check_canonical(addr)?;
-        let pdpt = self.next_table(self.root, addr.pml4_index(), Level::Pml4, page)?;
-        let pd = self.next_table(pdpt, addr.pdpt_index(), Level::Pdpt, page)?;
+        let pdpt = self.next_table(self.root, addr.pml4_index(), Level::Pml4, page, user)?;
+        let pd = self.next_table(pdpt, addr.pdpt_index(), Level::Pdpt, page, user)?;
 
         let entry = table(pd).get(addr.pd_index());
         if entry.is_present() && entry.is_huge(Level::Pd) {
             unsafe { self.split(page)? };
         }
-        self.next_table(pd, addr.pd_index(), Level::Pd, page)
+        self.next_table(pd, addr.pd_index(), Level::Pd, page, user)
     }
 
     /// Follow an entry down a level, allocating the next table if it is absent.
     ///
     /// `page` is carried only so a failure can name the address that caused it;
     /// a bare "there is a huge page in the way" is not a diagnosis.
+    ///
+    /// `user` describes the leaf this walk is heading for, and applies the whole
+    /// way down -- including to entries that already exist. Two user pages in
+    /// the same 2 MiB region share a page table, and the first of them creates
+    /// it; if the second could only create, never upgrade, then a supervisor
+    /// mapping made first anywhere in the same region would leave every user
+    /// page beneath it unreachable.
     fn next_table(
         &mut self,
         from: Frame,
         index: usize,
         level: Level,
         page: Page,
+        user: bool,
     ) -> Result<Frame, MapError> {
         let existing = table(from).get(index);
         if existing.is_present() {
@@ -549,11 +585,22 @@ impl AddressSpace {
                     _ => MapError::LargePage(page),
                 });
             }
+
+            if user && !existing.is_user() {
+                let frame = existing.frame();
+                table(from).set(index, Entry::table(frame, true));
+                // The easy flush to lose. Nothing about the *leaf* changed, so
+                // there is no instinct to invalidate -- but what the walker may
+                // have cached is the old, non-user intermediate, and a
+                // paging-structure cache hit on it faults a legitimate access.
+                unsafe { cpu::invlpg(page.start().as_u64()) };
+                return Ok(frame);
+            }
             return Ok(existing.frame());
         }
 
         let frame = super::alloc().ok_or(MapError::OutOfMemory)?;
-        table(from).set(index, Entry::table(frame));
+        table(from).set(index, Entry::table(frame, user));
         self.tables += 1;
         Ok(frame)
     }

@@ -300,13 +300,30 @@ impl Entry {
 
     /// Build a pointer to the next table down.
     ///
-    /// Always `PRESENT | WRITABLE`, never NX and never `USER`. The CPU takes the
-    /// most restrictive write bit and the *union* of NX across the whole walk,
-    /// so a restrictive intermediate would clamp every leaf beneath it.
-    /// Permissions belong on the leaf. Phase 7 adds `USER` here, because that
-    /// one is an AND rather than an OR.
-    pub fn table(frame: Frame) -> Self {
-        Self((frame.start().as_u64() & ADDR_MASK) | BIT_PRESENT | BIT_WRITABLE)
+    /// Always `PRESENT | WRITABLE` and never NX, whatever the leaf beneath will
+    /// be. The CPU takes the most restrictive write bit and the *union* of NX
+    /// across the whole walk, so a restrictive intermediate would clamp every
+    /// leaf under it -- including leaves mapped later by unrelated code.
+    /// Permissions belong on the leaf.
+    ///
+    /// `USER` is the exception, and `user` is why this takes an argument at
+    /// all: that bit is an AND across the walk rather than an OR, so a leaf is
+    /// reachable from ring 3 only if *every* entry above it has it. It cannot be
+    /// left to the leaf, and it cannot be set unconditionally either -- an
+    /// always-`USER` intermediate over a kernel page is how ring 3 reads kernel
+    /// memory, silently, with nothing faulting to say so.
+    pub fn table(frame: Frame, user: bool) -> Self {
+        let bits = (frame.start().as_u64() & ADDR_MASK) | BIT_PRESENT | BIT_WRITABLE;
+        Self(if user { bits | BIT_USER } else { bits })
+    }
+
+    /// Whether ring 3 may pass through or read this entry.
+    ///
+    /// Separate from [`flags`](Self::flags) because that one needs a
+    /// [`PageSize`] to place the PAT bit, and an intermediate entry has no size
+    /// to give it. `USER` is bit 2 at every level.
+    pub const fn is_user(self) -> bool {
+        self.0 & BIT_USER != 0
     }
 }
 

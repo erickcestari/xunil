@@ -12,6 +12,17 @@
 
 use crate::memory::VirtAddr;
 
+/// The first PML4 slot the kernel owns.
+///
+/// Slots 0..256 are the lower half and belong to whatever process is loaded;
+/// 256..512 are the kernel's, identical in every address space. The split is
+/// not a convention -- it is where the sign extension in a canonical address
+/// changes, so the two halves are as far apart as the architecture allows.
+///
+/// Phase 6 promised never to *remove* an entry from the kernel's half, which is
+/// what lets a process copy those slots once at creation and never resync.
+pub const KERNEL_PML4_START: usize = 256;
+
 /// The kernel heap, and how much of it there is.
 ///
 /// PML4 slot 384, chosen to be nowhere near anything else: the direct map is
