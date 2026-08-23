@@ -17,7 +17,10 @@ pub const BOOT_MAGIC: u64 = 0x584e_5549_4c42_4f4f;
 /// Bumped whenever a field in [`BootInfo`] moves, is added, or changes meaning.
 /// A stale `BOOTX64.EFI` next to a fresh `kernel.elf` then fails loudly instead
 /// of reading the wrong offsets.
-pub const BOOT_VERSION: u32 = 1;
+///
+/// 2: added `kernel_stack_size`, so the kernel can bound its own stack when
+///    walking frame pointers for a backtrace.
+pub const BOOT_VERSION: u32 = 2;
 
 /// Base of the direct map: every physical address `p` is readable at
 /// `p + PHYSICAL_MEMORY_OFFSET` once we are on our own page tables.
@@ -52,6 +55,9 @@ pub struct BootInfo {
     pub kernel_size: u64,
     /// Top of the stack the kernel is entered on (exclusive, 16-byte aligned).
     pub kernel_stack_top: u64,
+    /// Size of that stack. The page below it is an unmapped guard page, so this
+    /// is also what bounds a frame-pointer walk.
+    pub kernel_stack_size: u64,
     /// Physical address of the ACPI RSDP, or 0 if the firmware exposed none.
     pub rsdp_addr: u64,
     /// Physical address of the UEFI system table, kept for RuntimeServices.
@@ -69,6 +75,14 @@ impl BootInfo {
             return Err(BootInfoError::BadVersion(self.version));
         }
         Ok(())
+    }
+
+    /// Address range of the kernel stack as `(lowest, one past highest)`.
+    pub const fn kernel_stack_range(&self) -> (u64, u64) {
+        (
+            self.kernel_stack_top - self.kernel_stack_size,
+            self.kernel_stack_top,
+        )
     }
 
     /// # Safety

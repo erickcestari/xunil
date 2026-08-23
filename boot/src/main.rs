@@ -198,6 +198,7 @@ fn boot(image: Handle, system_table: *mut SystemTable) -> Result<(), BootError> 
             kernel_virt_base: kernel.virt_base,
             kernel_size: kernel.size,
             kernel_stack_top: KERNEL_STACK_TOP,
+            kernel_stack_size: KERNEL_STACK_SIZE,
             rsdp_addr: rsdp,
             uefi_system_table: system_table as u64,
         });
