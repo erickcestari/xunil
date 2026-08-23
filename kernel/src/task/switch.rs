@@ -156,6 +156,67 @@ pub unsafe fn prepare(top: u64, entry: extern "C" fn(u64), argument: u64) -> u64
     sp
 }
 
+/// Lay out a stack so that switching to it drops straight into ring 3.
+///
+/// The same function as [`prepare`] with `cs`, `ss` and `rsp` changed, which is
+/// what that one's doc comment predicted three phases ago. There is no
+/// trampoline and no `start`: `iretq` is already a privilege-level change, so
+/// the first instruction the task executes is the program's, in ring 3, with
+/// nothing of the kernel's on its stack.
+///
+/// `| 3` on both selectors is load-bearing. DPL 3 in the descriptor says who is
+/// *allowed* to use it; RPL 3 in the selector says who is *asking*. `iretq`
+/// refuses to lower privilege into a segment whose RPL says ring 0, so a bare
+/// `USER_CODE` here is a `#GP` on the very first transition, with an error code
+/// naming a selector that looks perfectly correct.
+///
+/// # Safety
+/// `top` must be one past the highest byte of a mapped, otherwise unused kernel
+/// stack, and `user_rsp` must be mapped in the address space this task runs in.
+pub unsafe fn prepare_user(top: u64, entry: u64, user_rsp: u64) -> u64 {
+    let sp = (top - size_of::<Bootstrap>() as u64) & !0xf;
+
+    let bootstrap = Bootstrap {
+        r15: 0,
+        r14: 0,
+        r13: 0,
+        r12: 0,
+        rbx: 0,
+        rbp: 0,
+        resume: trap_return as *const () as u64,
+        frame: TrapFrame {
+            // Every register zeroed, which is a decision and not a default: a
+            // non-zero one here is a word of kernel state handed to ring 3 on
+            // its first instruction, and nothing downstream would report it.
+            r15: 0,
+            r14: 0,
+            r13: 0,
+            r12: 0,
+            r11: 0,
+            r10: 0,
+            r9: 0,
+            r8: 0,
+            rbp: 0,
+            rdi: 0,
+            rsi: 0,
+            rdx: 0,
+            rcx: 0,
+            rbx: 0,
+            rax: 0,
+            vector: 0,
+            error_code: 0,
+            rip: entry,
+            cs: (gdt::USER_CODE | 3) as u64,
+            rflags: RFLAGS_INITIAL,
+            rsp: user_rsp,
+            ss: (gdt::USER_DATA | 3) as u64,
+        },
+    };
+
+    unsafe { core::ptr::write_volatile(sp as *mut Bootstrap, bootstrap) };
+    sp
+}
+
 /// Every task begins here, with its entry point in `rdi` and its argument in
 /// `rsi`, put there by the frame [`prepare`] built.
 extern "C" fn start(entry: extern "C" fn(u64), argument: u64) -> ! {

@@ -16,7 +16,7 @@ use core::arch::naked_asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::backtrace;
-use crate::println;
+use crate::{print, println};
 
 use super::cpu;
 
@@ -42,6 +42,8 @@ pub static SPURIOUS: AtomicU64 = AtomicU64::new(0);
 pub static APIC_ERRORS: AtomicU64 = AtomicU64::new(0);
 /// Interrupts arriving on a vector nothing claims.
 pub static UNEXPECTED: AtomicU64 = AtomicU64::new(0);
+/// Ring-3 tasks ended by a fault rather than by asking.
+pub static KILLED: AtomicU64 = AtomicU64::new(0);
 
 /// One bit per vector, so an unclaimed vector is described once rather than
 /// every time it arrives.
@@ -246,6 +248,11 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         }
         DOUBLE_FAULT => double_fault(frame),
+        // A fault in ring 3 ends the program, not the machine. The first time
+        // this kernel has had that distinction to make, and the reason it has
+        // to: an unprivileged bad pointer must not be able to stop the CPU, or
+        // every later phase runs at the mercy of whatever `init.elf` does.
+        vector if vector < 32 && frame.cs & 3 == 3 => kill(frame),
         vector if vector < 32 => fatal(frame),
 
         vector if vector == super::apic::TIMER_VECTOR as usize => unsafe {
@@ -305,6 +312,35 @@ fn double_fault(frame: &TrapFrame) -> ! {
         println!("  the interrupted stack was unusable; this ran on IST1");
     }
     halt()
+}
+
+/// End the ring-3 task that faulted, and carry on.
+///
+/// Reported in one line rather than through `report`, because this is a routine
+/// event with a routine cause -- a program did something it was not allowed to
+/// -- and the forty-line register dump is for faults the kernel is *not*
+/// designed to survive. Burying those under these would be the wrong trade.
+///
+/// The first time this kernel has had a fault that is not fatal to the machine,
+/// and it has to be: an unprivileged bad pointer that could stop the CPU would
+/// leave every later phase running at the mercy of whatever `init.elf` does.
+/// The self-test suite is the immediate case -- one bad user pointer would end
+/// the run before the terminal `#DF` case ever got to go.
+fn kill(frame: &TrapFrame) -> ! {
+    KILLED.fetch_add(1, Ordering::Relaxed);
+    print!(
+        "  killed {:?}: {} at rip {:#018x}",
+        crate::sched::current_id(),
+        name(frame.vector),
+        frame.rip,
+    );
+    if frame.vector as usize == PAGE_FAULT {
+        print!(" touching {:#018x}", cpu::read_cr2());
+    }
+    println!();
+    // Never returns, so `trap_return` is never reached and the frame this was
+    // handed is abandoned along with the rest of the stack it sits on.
+    crate::sched::exit()
 }
 
 fn fatal(frame: &TrapFrame) -> ! {

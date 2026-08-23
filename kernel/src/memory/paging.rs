@@ -300,6 +300,25 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Describe an existing tree by the frame holding its PML4.
+    ///
+    /// Behind the test feature because it has exactly one caller and no safe
+    /// one: reading a tree you do not own is only defensible when you know it
+    /// is still there, and the self-tests know because nothing has torn the
+    /// process down yet.
+    ///
+    /// For inspecting a tree the kernel is not running on and does not own --
+    /// a process's, after the scheduler has taken the `Process` that held it.
+    /// `tables: 0` because this instance did not build any and must not report
+    /// another's, which is the same reason [`active`](Self::active) says zero.
+    ///
+    /// # Safety
+    /// `root` must hold a well-formed PML4 that is still allocated.
+    #[cfg(feature = "selftest")]
+    pub unsafe fn at(root: Frame) -> Self {
+        Self { root, tables: 0 }
+    }
+
     /// Adopt whatever `cr3` currently points at.
     ///
     /// # Safety

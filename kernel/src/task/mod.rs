@@ -25,6 +25,7 @@ use crate::layout;
 use crate::memory::paging::AddressSpace;
 use crate::memory::table::{Caching, Flags};
 use crate::memory::{self, Page, VirtAddr};
+use crate::process::Process;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct TaskId(pub u64);
@@ -124,6 +125,45 @@ impl Task {
             rsp,
             stack: (low, high),
             space: None,
+        })
+    }
+
+    /// A task that runs in ring 3, in an address space of its own.
+    ///
+    /// It still gets a kernel stack out of the same arena, and that is the
+    /// point rather than an implementation detail: a process is a task that
+    /// happens to spend its time in ring 3, and every time it enters the kernel
+    /// -- through a syscall, through a fault, through a timer interrupt -- it
+    /// needs somewhere to be. `rsp0` and the per-CPU block both name this
+    /// stack while it is running.
+    pub fn user(name: &str, process: Process) -> Result<Self, SpawnError> {
+        let id = TaskId(NEXT_ID.fetch_add(1, Ordering::Relaxed));
+        assert!(
+            (id.0 as usize) < MAX_TASKS,
+            "more tasks than the stack arena has room to name",
+        );
+
+        let (low, high) = stack_range(id);
+        let pages = layout::TASK_STACK_SIZE / Page::SIZE as usize;
+        unsafe {
+            memory::map_pages(
+                Page::containing(VirtAddr::new(low)),
+                pages,
+                Flags::WRITABLE,
+                Caching::WriteBack,
+            )
+        }
+        .map_err(|_| SpawnError::OutOfMemory)?;
+
+        let rsp = unsafe { switch::prepare_user(high, process.entry, process.stack_top) };
+
+        Ok(Self {
+            id,
+            name: String::from(name),
+            state: State::Runnable,
+            rsp,
+            stack: (low, high),
+            space: Some(process.space),
         })
     }
 }

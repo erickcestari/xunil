@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use xnuil_boot_info::MemoryKind;
 
 use crate::acpi;
-use crate::arch::x86_64::{apic, cpu, percpu, pic};
+use crate::arch::x86_64::{apic, cpu, percpu, pic, syscall};
 use crate::arch::x86_64::{gdt, qemu, trap};
 use crate::console::{self, framebuffer::Color};
 use crate::layout;
@@ -26,7 +26,8 @@ use crate::memory::addr::PhysAddr;
 use crate::memory::paging::AddressSpace;
 use crate::memory::table::{Caching, Flags, PageSize};
 use crate::memory::{self, Frame, Page, VirtAddr};
-use crate::process::Process;
+use crate::process::Placement;
+use crate::report;
 use crate::sched;
 use crate::task;
 use crate::time;
@@ -433,6 +434,79 @@ fn test_process_space_shares_the_kernel_half() -> bool {
     shares && empty
 }
 
+/// Give the ring-3 program time to finish its scripted sequence.
+///
+/// It runs as another task, so "has it got there yet" is a real question rather
+/// than a formality -- yielding once is not enough, because it takes several
+/// turns to get through. Bounded rather than open-ended: a program that never
+/// finishes should fail the tests that read its records, not hang the suite.
+fn wait_for_user() -> bool {
+    for _ in 0..1000 {
+        if trap::KILLED.load(Ordering::Relaxed) > 0 {
+            return true;
+        }
+        sched::yield_now();
+    }
+    false
+}
+
+/// The program was really in ring 3, according to the program.
+///
+/// `cs` read by the program itself, reported through a syscall, and checked
+/// here -- rather than inferred from the fact that it did not crash. RPL 3 in a
+/// `cs` is the only direct evidence available, and the kernel cannot produce it
+/// on the program's behalf.
+fn test_the_program_reached_ring_three() -> bool {
+    report::reported(report::REPORT_CS) == Some((gdt::USER_CODE | 3) as u64)
+}
+
+/// Every syscall arrived with interrupts off.
+///
+/// What `IA32_FMASK` is for, observed rather than trusted. `syscall` does not
+/// clear `IF` by itself, and without the mask an interrupt can be delivered
+/// after the privilege change and before the stack switch -- in ring 0, on ring
+/// 3's stack, at an address ring 3 chose. That window is a handful of
+/// instructions wide, so it does not reproduce under test; it reproduces in the
+/// field. The counter is incremented on every syscall, so this covers all of
+/// them rather than a sampled one.
+fn test_syscalls_arrive_with_interrupts_off() -> bool {
+    let served = syscall::SYSCALLS.load(Ordering::Relaxed);
+    let leaky = syscall::SYSCALLS_WITH_INTERRUPTS.load(Ordering::Relaxed);
+    if leaky != 0 {
+        println!("       {leaky} of {served} syscalls entered with IF set");
+    }
+    served > 0 && leaky == 0
+}
+
+/// A syscall returns to the instruction after it, over and over.
+///
+/// Not observable directly from ring 0, so it is observed by consequence: the
+/// program makes four reports separated by other syscalls, and a return that
+/// landed anywhere else would mean the later ones never arrive. Their all being
+/// present is the assertion.
+fn test_syscalls_return_where_they_came_from() -> bool {
+    [
+        report::REPORT_CS,
+        report::REPORT_KERNEL_POINTER,
+        report::REPORT_UNMAPPED_POINTER,
+        report::REPORT_UPTIME,
+    ]
+    .iter()
+    .all(|&kind| report::reported(kind).is_some())
+}
+
+/// A ring-3 fault ends the program and leaves the machine running.
+///
+/// The headline claim of the phase, and the reason the program's last act is a
+/// deliberate write into the kernel's half rather than a clean `exit`. A claim
+/// that is never exercised is not a claim -- and the fact that this suite is
+/// still running to report the result is half the evidence.
+fn test_a_faulting_program_is_killed_and_the_kernel_is_not() -> bool {
+    trap::KILLED.load(Ordering::Relaxed) == 1
+        && report::reported(report::REPORT_UPTIME).is_some()
+        && sched::census().0 >= 3
+}
+
 /// `GS.base` points at the per-CPU block, and an interrupt leaves it there.
 ///
 /// The second half is the one worth having. `isr_common` and `trap_return`
@@ -489,11 +563,11 @@ fn test_kernel_stack_is_the_running_task_s(machine: &Machine) -> bool {
 /// Walked at every level rather than read off the leaf, because `USER` is an
 /// AND across the walk -- `translate` reports the leaf, and the leaf is exactly
 /// where a missing or a stray intermediate bit is invisible.
-fn test_user_pages_are_reachable_and_kernel_pages_are_not(init: Option<&Process>) -> bool {
+fn test_user_pages_are_reachable_and_kernel_pages_are_not(init: Option<Placement>) -> bool {
     let Some(init) = init else {
         return false;
     };
-    let process = &init.space;
+    let process = unsafe { init.space() };
 
     let user_reaches = [init.entry, init.stack_top - 8]
         .iter()
@@ -1722,7 +1796,7 @@ fn test_the_handoff_came_back(machine: &Machine) -> bool {
     true
 }
 
-pub fn run(machine: &Machine, init: Option<&Process>) -> ! {
+pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
     println!();
     println!("kernel self-tests");
 
@@ -1837,6 +1911,25 @@ pub fn run(machine: &Machine, init: Option<&Process>) -> ! {
         "paging: a process tree is empty below and the kernel's above",
         test_process_space_shares_the_kernel_half(),
     );
+    let finished = wait_for_user();
+    record("user: the program ran to the end of its script", finished);
+    record(
+        "user: the program reached ring 3",
+        test_the_program_reached_ring_three(),
+    );
+    record(
+        "syscall: every syscall arrived with interrupts off",
+        test_syscalls_arrive_with_interrupts_off(),
+    );
+    record(
+        "syscall: a syscall returns where it came from",
+        test_syscalls_return_where_they_came_from(),
+    );
+    record(
+        "user: a faulting program is killed and the kernel is not",
+        test_a_faulting_program_is_killed_and_the_kernel_is_not(),
+    );
+
     record(
         "percpu: gs base survives an interrupt",
         test_gs_base_survives_an_interrupt(),

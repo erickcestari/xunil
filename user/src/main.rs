@@ -49,6 +49,14 @@ pub extern "C" fn _start() -> ! {
     sys::report(sys::REPORT_UPTIME, sys::uptime() as u64);
 
     sys::write(b"ring 3 done\n");
+
+    // And then do the one thing this program is not allowed to do, on purpose.
+    // Not `exit`, because a clean exit is the easy half: the kernel surviving a
+    // program that misbehaves is the claim phase 7 actually has to make, and a
+    // claim that is never exercised is not a claim. The kernel reports the kill
+    // and keeps running; nothing below this line executes.
+    unsafe { (0xffff_ffff_8000_0000u64 as *mut u64).write_volatile(0) };
+
     sys::exit(0)
 }
 

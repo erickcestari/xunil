@@ -33,6 +33,7 @@ use crate::arch::x86_64::{cpu, gdt};
 use crate::backtrace;
 use crate::memory::paging::{self, AddressSpace};
 use crate::memory::{self, Frame};
+use crate::process::Process;
 use crate::sync::IrqSpinLock;
 use crate::task::{SpawnError, State, Task, TaskId, switch};
 
@@ -98,6 +99,26 @@ pub fn spawn(name: &str, entry: extern "C" fn(u64), argument: u64) -> Result<Tas
     guard
         .as_mut()
         .expect("scheduler used before init")
+        .tasks
+        .push(task);
+    Ok(id)
+}
+
+/// Put a loaded program on the run queue, to be entered in ring 3.
+///
+/// Separate from [`spawn`] because the two take incomparable things. A kernel
+/// task is a function pointer, which is an address in *this* address space; a
+/// process is an entry point in an address space that is not this one, and no
+/// Rust type can express that. Trying to unify them would mean a function
+/// pointer that must not be called.
+pub fn spawn_user(name: &str, process: Process) -> Result<TaskId, SpawnError> {
+    let task = Box::new(Task::user(name, process)?);
+    let id = task.id;
+
+    let mut guard = SCHEDULER.lock();
+    guard
+        .as_mut()
+        .expect("spawn before the scheduler exists")
         .tasks
         .push(task);
     Ok(id)

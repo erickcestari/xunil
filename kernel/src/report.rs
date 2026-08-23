@@ -4,11 +4,11 @@
 //! self-test build wants the same information in a shorter form: when a fault
 //! test fails, `cr3` and the memory totals are exactly the context you need.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use xnuil_boot_info::{MemoryKind, MemoryRegion};
 
-use crate::arch::x86_64::{cpu, trap};
+use crate::arch::x86_64::{cpu, syscall, trap};
 use crate::console::{self, framebuffer::Color};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -283,6 +283,15 @@ pub fn tasks() {
     println!(
         "  round trip    {} switches across one yield, {cycles} cycles",
         switches - before,
+    );
+    // Here rather than up with the other counters because up there they are
+    // always zero: nothing has entered ring 3 yet. This runs after the spawn,
+    // and the yield above is what gives the program a chance to run first.
+    println!(
+        "  syscalls      {} served, {} with interrupts on, {} killed by a fault",
+        syscall::SYSCALLS.load(Ordering::Relaxed),
+        syscall::SYSCALLS_WITH_INTERRUPTS.load(Ordering::Relaxed),
+        trap::KILLED.load(Ordering::Relaxed),
     );
 }
 
@@ -599,4 +608,69 @@ fn human_size(bytes: u64) -> impl core::fmt::Display {
         }
     }
     Human(bytes)
+}
+
+/// What ring 3 has told the kernel, by kind.
+///
+/// The self-tests run in ring 0 as task 0, so they cannot test ring 3 by being
+/// there. They test it by watching: `init.elf` performs a scripted sequence and
+/// these are what it left behind.
+///
+/// Kinds are duplicated in `user/src/sys.rs` rather than shared through a
+/// crate, and the duplication is checked rather than trusted -- a number that
+/// disagreed would land in the wrong slot and the test that reads it would go
+/// red. That is the same check a shared crate would give, without implying the
+/// kernel and the program are built together, which is the thing phase 9 is
+/// going to stop being true.
+pub const REPORT_CS: u64 = 1;
+pub const REPORT_KERNEL_POINTER: u64 = 2;
+pub const REPORT_UNMAPPED_POINTER: u64 = 3;
+pub const REPORT_UPTIME: u64 = 4;
+pub const REPORT_KINDS: usize = 5;
+
+#[allow(clippy::declare_interior_mutable_const)]
+const UNREPORTED: AtomicU64 = AtomicU64::new(0);
+static FROM_USER: [AtomicU64; REPORT_KINDS] = [UNREPORTED; REPORT_KINDS];
+
+/// One bit per kind that has been reported at least once.
+///
+/// A separate bitmask rather than a sentinel in the value, because there is no
+/// value left to spare: ring 3 reports syscall return codes, and an error is
+/// `-1`, which is `u64::MAX`. Storing "value plus one" makes exactly that case
+/// indistinguishable from silence -- and it is the case the pointer tests are
+/// about.
+static SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Record something ring 3 asked the kernel to see, and say so.
+///
+/// Printed as well as stored because a normal boot has no self-tests to read
+/// the store, and "the program ran" is otherwise only visible as a task that
+/// has quietly become `Exited`.
+pub fn from_user(kind: u64, value: u64) {
+    let Some(slot) = FROM_USER.get(kind as usize) else {
+        println!("  ring 3        reported unknown kind {kind} = {value:#x}");
+        return;
+    };
+    slot.store(value, Ordering::Relaxed);
+    SEEN.fetch_or(1 << kind, Ordering::Relaxed);
+
+    let name = match kind {
+        REPORT_CS => "cs",
+        REPORT_KERNEL_POINTER => "kernel pointer refused",
+        REPORT_UNMAPPED_POINTER => "unmapped pointer refused",
+        REPORT_UPTIME => "uptime (us)",
+        _ => "unknown",
+    };
+    println!("  ring 3        {name} = {value:#x}");
+}
+
+/// What ring 3 reported for `kind`, or `None` if it never did.
+///
+/// Behind the test feature because reading the store is what the tests do; a
+/// normal boot sees these go past on the console as they arrive.
+#[cfg(feature = "selftest")]
+pub fn reported(kind: u64) -> Option<u64> {
+    let slot = FROM_USER.get(kind as usize)?;
+    let seen = SEEN.load(Ordering::Relaxed) & (1 << kind) != 0;
+    seen.then(|| slot.load(Ordering::Relaxed))
 }

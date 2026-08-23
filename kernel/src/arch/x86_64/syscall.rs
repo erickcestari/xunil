@@ -46,7 +46,6 @@ use super::trap::{TrapFrame, trap_return};
 /// here, and nothing dispatches on it.
 pub const SYSCALL_VECTOR: u64 = 0x80;
 
-pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
 pub const SYS_YIELD: u64 = 3;
 pub const SYS_UPTIME: u64 = 4;

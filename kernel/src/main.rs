@@ -149,6 +149,20 @@ fn run(machine: Machine) -> ! {
         !cfg!(feature = "selftest"),
     );
 
+    // Parsed and mapped before `sti`, entered after. Building the tree and
+    // running in it are separate failures with separate causes, and keeping
+    // them apart means the mappings can be inspected from ring 0 -- by the
+    // pre-flight, by the report, and by the tests -- where a wrong answer is
+    // still printable.
+    let init = load_init(&machine);
+    let placement = init.as_ref().map(process::Process::placement);
+
+    // Only useful with something to run, and harmless without: turning
+    // `syscall` on does not by itself let anything reach it.
+    if !unsafe { arch::x86_64::syscall::init() } {
+        println!("  syscall       unsupported; no userspace this boot");
+    }
+
     // Four phases after `enable_interrupts` was deleted for having no safe
     // caller. Everything below this line runs on a live machine, which is the
     // point: the tests are the regression test for this phase.
@@ -162,28 +176,37 @@ fn run(machine: Machine) -> ! {
         // So there is no "task zero is different" branch in the scheduler.
         unsafe { sched::init(machine.kernel_stack_range()) };
         sched::spawn("idle", sched::idle, 0).expect("could not spawn the idle task");
+
+        // After the scheduler exists, because the moment it is runnable the
+        // timer can preempt into it.
+        if let Some(process) = init {
+            match sched::spawn_user("init", process) {
+                Ok(id) => println!("  init          {id:?}, entering ring 3"),
+                Err(error) => println!("  init          will not start ({error:?})"),
+            }
+        }
         report::tasks();
     } else {
         println!("xnuil: no usable timer; leaving interrupts off");
     }
 
-    // Loaded but not yet entered. Building the tree and running in it are
-    // separate failures with separate causes, and keeping them separate means
-    // the mappings can be inspected -- by the report and by the tests -- from
-    // ring 0, where a wrong answer is still printable.
-    let init = load_init(&machine);
+    if let Some(placement) = placement {
+        println!(
+            "  init          entry {:#018x} stack {:#018x} pml4 {:#018x}",
+            placement.entry,
+            placement.stack_top,
+            placement.root.start().as_u64(),
+        );
+    }
 
     #[cfg(feature = "selftest")]
-    selftest::run(&machine, init.as_ref());
+    selftest::run(&machine, placement);
 
     #[cfg(not(feature = "selftest"))]
     {
         println!();
         console::set_color(Color::YELLOW);
-        match init {
-            Some(_) => println!("init.elf is mapped in a tree of its own. Ring 3 is next."),
-            None => println!("phase 6 complete: task 0 is leaving, the scheduler has it."),
-        }
+        println!("phase 7 complete: init.elf is in ring 3, calling in through syscall.");
         console::set_color(Color::WHITE);
 
         // Not `halt_forever`. The machine now idles rather than stopping: the
@@ -208,14 +231,7 @@ fn load_init(machine: &Machine) -> Option<process::Process> {
     match process::Process::load(machine.initrd) {
         Ok(process) => {
             let (low, high) = process::Process::span(machine.initrd).unwrap_or((0, 0));
-            println!(
-                "  init          {low:#018x}..{high:#018x} entry {:#018x} stack {:#018x}",
-                process.entry, process.stack_top,
-            );
-            println!(
-                "                pml4 {:#018x}",
-                process.space.root().start().as_u64(),
-            );
+            println!("  init          {low:#018x}..{high:#018x}");
             Some(process)
         }
         Err(error) => {

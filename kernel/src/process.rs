@@ -132,10 +132,44 @@ impl Process {
         Ok(())
     }
 
+    /// The facts about a process that outlive the `Process` itself.
+    ///
+    /// Taken before the scheduler takes ownership, because after that the tree
+    /// is inside a `Task` inside a locked `Vec` -- and the boot report and the
+    /// self-tests both want to look at it without taking the scheduler's lock
+    /// to do so. Everything here is `Copy`, so nothing about the process's
+    /// lifetime is implied by holding one.
+    pub fn placement(&self) -> Placement {
+        Placement {
+            root: self.space.root(),
+            entry: self.entry,
+            stack_top: self.stack_top,
+        }
+    }
+
     /// Where the program's own pages live, for the boot report.
     pub fn span(image: &[u8]) -> Option<(u64, u64)> {
         let parsed = xnuil_elf::parse(image).ok()?;
         Some((parsed.virt_base, parsed.virt_base + parsed.size))
+    }
+}
+
+/// A process's tree and entry point, without the process.
+#[derive(Clone, Copy)]
+pub struct Placement {
+    pub root: Frame,
+    pub entry: u64,
+    pub stack_top: u64,
+}
+
+impl Placement {
+    /// The tree, for reading only.
+    ///
+    /// # Safety
+    /// The process must not have been torn down.
+    #[cfg(feature = "selftest")]
+    pub unsafe fn space(&self) -> AddressSpace {
+        unsafe { AddressSpace::at(self.root) }
     }
 }
 

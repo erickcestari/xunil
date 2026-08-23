@@ -101,6 +101,15 @@ pub const IA32_PAT: u32 = 0x0000_0277;
 /// `EFER.NXE`. Bit 63 of a page-table entry is a *reserved* bit until this is
 /// set, not a no-execute bit.
 pub const EFER_NXE: u64 = 1 << 11;
+/// System Call Extensions: without it, `syscall` is `#UD` in long mode.
+pub const EFER_SCE: u64 = 1 << 0;
+
+/// Selector bases `syscall` and `sysret` derive their `cs` and `ss` from.
+pub const IA32_STAR: u32 = 0xc000_0081;
+/// Where `syscall` jumps.
+pub const IA32_LSTAR: u32 = 0xc000_0082;
+/// Bits `syscall` clears in `rflags`.
+pub const IA32_FMASK: u32 = 0xc000_0084;
 
 /// # Safety
 /// `msr` must be one the CPU implements; reading a missing MSR is a `#GP`.
@@ -139,6 +148,18 @@ pub fn has_nx() -> bool {
         return false;
     }
     unsafe { cpuid(0x8000_0001) }.3 & (1 << 20) != 0
+}
+
+/// Does this CPU implement `syscall`/`sysret`? Leaf `0x8000_0001`, EDX bit 11.
+///
+/// Universally true on x86-64 -- long mode was introduced with it -- and asked
+/// anyway, because the alternative to asking is a `#UD` on the first `syscall`
+/// with nothing to explain it.
+pub fn has_syscall() -> bool {
+    if unsafe { cpuid(0x8000_0000) }.0 < 0x8000_0001 {
+        return false;
+    }
+    unsafe { cpuid(0x8000_0001) }.3 & (1 << 11) != 0
 }
 
 /// Does this CPU have a local APIC? CPUID leaf 1, EDX bit 9.

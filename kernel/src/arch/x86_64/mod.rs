@@ -10,6 +10,7 @@ pub mod port;
 // nothing to say to it.
 #[cfg(feature = "selftest")]
 pub mod qemu;
+pub mod syscall;
 pub mod trap;
 
 use xnuil_boot_info::BootInfo;
