@@ -218,7 +218,10 @@ impl AddressSpace {
         if table(pt).get(index).is_present() {
             return Err(MapError::AlreadyMapped(page));
         }
-        table(pt).set(index, Entry::leaf(frame, flags, caching, PageSize::Size4KiB));
+        table(pt).set(
+            index,
+            Entry::leaf(frame, flags, caching, PageSize::Size4KiB),
+        );
         // x86 does not cache non-present translations, so this is insurance
         // rather than necessity. It costs one instruction and deletes the entire
         // "forgot to flush" class of bug.
@@ -253,7 +256,10 @@ impl AddressSpace {
         if table(pd).get(index).is_present() {
             return Err(MapError::AlreadyMapped(page));
         }
-        table(pd).set(index, Entry::leaf(frame, flags, caching, PageSize::Size2MiB));
+        table(pd).set(
+            index,
+            Entry::leaf(frame, flags, caching, PageSize::Size2MiB),
+        );
         unsafe { cpu::invlpg(addr.as_u64()) };
         Ok(())
     }
@@ -585,7 +591,8 @@ fn build_kernel(boot_info: &BootInfo, live: &AddressSpace) -> Result<AddressSpac
     //    Deciding the memory type inside the loop keeps it in one place; phase
     //    3's PAT commit changes this line and nothing else.
     let fb_start = framebuffer_start(boot_info) & !(large - 1);
-    let fb_end = (framebuffer_start(boot_info) + framebuffer_len(boot_info)).next_multiple_of(large);
+    let fb_end =
+        (framebuffer_start(boot_info) + framebuffer_len(boot_info)).next_multiple_of(large);
     let mut offset = 0u64;
     while offset < span {
         let caching = if framebuffer_len(boot_info) != 0 && (fb_start..fb_end).contains(&offset) {
@@ -615,7 +622,8 @@ fn build_kernel(boot_info: &BootInfo, live: &AddressSpace) -> Result<AddressSpac
         if section.executable {
             flags = flags | Flags::EXECUTABLE;
         }
-        let phys = boot_info.kernel_phys_base + (section.start.as_u64() - boot_info.kernel_virt_base);
+        let phys =
+            boot_info.kernel_phys_base + (section.start.as_u64() - boot_info.kernel_virt_base);
         unsafe {
             space.map_range(
                 section.start,
@@ -751,7 +759,11 @@ fn preflight(new: &AddressSpace, live: &AddressSpace, boot_info: &BootInfo) -> b
     // its own line: it is the one address where being wrong is unrecoverable
     // rather than merely fatal.
     require("rsp", VirtAddr::new(rsp), 1);
-    require("boot info", VirtAddr::new(boot_info as *const BootInfo as u64), size_of::<BootInfo>() as u64);
+    require(
+        "boot info",
+        VirtAddr::new(boot_info as *const BootInfo as u64),
+        size_of::<BootInfo>() as u64,
+    );
     require(
         "regions",
         VirtAddr::new(boot_info.regions_ptr),

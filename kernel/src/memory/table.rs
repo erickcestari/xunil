@@ -134,7 +134,6 @@ impl Flags {
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
-
 }
 
 impl core::ops::BitOr for Flags {
@@ -158,7 +157,11 @@ impl fmt::Debug for Flags {
             "-"
         })?;
         f.write_str(if self.contains(Self::USER) { "u" } else { "-" })?;
-        f.write_str(if self.contains(Self::GLOBAL) { "g" } else { "-" })
+        f.write_str(if self.contains(Self::GLOBAL) {
+            "g"
+        } else {
+            "-"
+        })
     }
 }
 

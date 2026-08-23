@@ -377,7 +377,6 @@ fn test_reservations_hold(boot_info: &BootInfo) -> bool {
     ok
 }
 
-
 /// The address space, asked directly rather than assumed.
 ///
 /// Every case below runs against whatever `cr3` currently holds, which is the
@@ -399,7 +398,10 @@ fn test_sections_have_their_permissions() -> bool {
 
     for section in layout::sections() {
         let Some(t) = space.translate(section.start) else {
-            println!("       {} at {:?} is not mapped", section.name, section.start);
+            println!(
+                "       {} at {:?} is not mapped",
+                section.name, section.start
+            );
             ok = false;
             continue;
         };
@@ -566,9 +568,8 @@ fn test_the_identity_map_is_gone(boot_info: &BootInfo) -> bool {
 fn test_the_image_alias_is_read_only(boot_info: &BootInfo) -> bool {
     let mut offset = 0u64;
     while offset < boot_info.kernel_size {
-        let addr = VirtAddr::new(
-            boot_info.physical_memory_offset + boot_info.kernel_phys_base + offset,
-        );
+        let addr =
+            VirtAddr::new(boot_info.physical_memory_offset + boot_info.kernel_phys_base + offset);
         match memory::translate(addr) {
             Some(t) if !t.flags.contains(Flags::WRITABLE) => {}
             other => {
@@ -607,8 +608,7 @@ fn test_map_write_unmap_fault() -> bool {
     };
     // Written through the page, read back through the direct map: the mapping
     // has to point at the frame we actually asked for, not merely at something.
-    let aliased =
-        unsafe { core::ptr::read_volatile(frame.start().as_mut_ptr::<u64>()) } == PATTERN;
+    let aliased = unsafe { core::ptr::read_volatile(frame.start().as_mut_ptr::<u64>()) } == PATTERN;
 
     let returned = matches!(unsafe { memory::unmap(page) }, Ok(back) if back == frame);
     let gone = memory::translate(page.start()).is_none();
@@ -709,14 +709,14 @@ fn test_the_bootloader_memory_came_back(boot_info: &BootInfo) -> bool {
     let covered = memory::stats().total;
     let mut checked = 0usize;
 
-    for region in regions.iter().filter(|region| {
-        matches!(
-            region.kind,
-            MemoryKind::Bootloader | MemoryKind::PageTables
-        )
-    }) {
+    for region in regions
+        .iter()
+        .filter(|region| matches!(region.kind, MemoryKind::Bootloader | MemoryKind::PageTables))
+    {
         let first = Frame::containing(PhysAddr::new(region.start).align_up(Frame::SIZE)).index();
-        let last = Frame::containing(PhysAddr::new(region.end)).index().min(covered);
+        let last = Frame::containing(PhysAddr::new(region.end))
+            .index()
+            .min(covered);
         for index in first..last {
             let frame = Frame::from_index(index);
             // Below 1 MiB is never allocatable no matter what the map says.
@@ -724,7 +724,10 @@ fn test_the_bootloader_memory_came_back(boot_info: &BootInfo) -> bool {
                 continue;
             }
             if !memory::is_free(frame) {
-                println!("       {frame:?} in a {} region is still in use", region.kind.name());
+                println!(
+                    "       {frame:?} in a {} region is still in use",
+                    region.kind.name()
+                );
                 return false;
             }
             checked += 1;
@@ -750,7 +753,10 @@ fn test_the_handoff_survived_the_reclaim(boot_info: &BootInfo) -> bool {
         let last = Frame::containing(PhysAddr::new(phys + len - 1)).index();
         for index in first..=last {
             if memory::is_free(Frame::from_index(index)) {
-                println!("       {name}: {:?} was freed and is still in use", Frame::from_index(index));
+                println!(
+                    "       {name}: {:?} was freed and is still in use",
+                    Frame::from_index(index)
+                );
                 ok = false;
             }
         }

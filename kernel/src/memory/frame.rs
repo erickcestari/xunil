@@ -125,7 +125,8 @@ impl BitmapAllocator {
     /// region, and a `Bootloader` region can dip below 1 MiB too.
     fn reserve_permanent(&mut self) {
         self.reserve(PhysAddr::ZERO, PhysAddr::new(LOW_MEMORY_LIMIT));
-        let bitmap_end = self.bitmap_start.start().as_u64() + self.bitmap_frames as u64 * Frame::SIZE;
+        let bitmap_end =
+            self.bitmap_start.start().as_u64() + self.bitmap_frames as u64 * Frame::SIZE;
         self.reserve(self.bitmap_start.start(), PhysAddr::new(bitmap_end));
     }
 

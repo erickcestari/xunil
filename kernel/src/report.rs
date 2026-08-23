@@ -59,7 +59,10 @@ fn report_paging(boot_info: &BootInfo) {
     let (stack_low, _) = boot_info.kernel_stack_range();
     describe("stack", VirtAddr::new(stack_low));
     describe("guard", VirtAddr::new(stack_low - Page::SIZE));
-    describe("direct map", VirtAddr::new(boot_info.physical_memory_offset));
+    describe(
+        "direct map",
+        VirtAddr::new(boot_info.physical_memory_offset),
+    );
     if boot_info.framebuffer.is_present() {
         describe("framebuffer", VirtAddr::new(boot_info.framebuffer.address));
     }
