@@ -9,6 +9,9 @@
 //! says. The result is an exit status, so `just test` either passes or does
 //! not, with no serial output to read.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::alloc::Layout;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use xnuil_boot_info::MemoryKind;
@@ -742,6 +745,227 @@ fn test_the_bootloader_memory_came_back(machine: &Machine) -> bool {
     true
 }
 
+/// A `Box` holds what was put in it, and its memory is inside the heap.
+fn test_a_box_round_trips() -> bool {
+    const PATTERN: u64 = 0x5157_9bd3_0f1e_2c4a;
+    let boxed = Box::new(PATTERN);
+    let address = &*boxed as *const u64 as u64;
+
+    let base = layout::HEAP_BASE.as_u64();
+    let inside = (base..base + layout::HEAP_SIZE as u64).contains(&address);
+    if !inside {
+        println!("       a Box landed at {address:#018x}, outside the heap");
+        return false;
+    }
+    *boxed == PATTERN
+}
+
+/// A `Vec` that outgrows its buffer several times still holds what was pushed.
+///
+/// The reallocation is the subject. Growing copies the old contents into a new
+/// block and frees the old one, so this exercises `alloc` and `dealloc` against
+/// each other about ten times over rather than once.
+fn test_a_vec_survives_reallocation() -> bool {
+    let mut values: Vec<u64> = Vec::new();
+    for value in 0..4096u64 {
+        values.push(value.wrapping_mul(2_654_435_761));
+    }
+    if values.len() != 4096 {
+        println!("       pushed 4096, got {}", values.len());
+        return false;
+    }
+    values
+        .iter()
+        .enumerate()
+        .all(|(index, &value)| value == (index as u64).wrapping_mul(2_654_435_761))
+}
+
+/// An over-aligned request comes back over-aligned.
+///
+/// 4 KiB, which is far past anything the allocator's own bookkeeping needs, so
+/// it can only be satisfied by skipping bytes at the front of a block -- the
+/// path that has to leave the skipped part either empty or big enough to record
+/// as free.
+fn test_alignment_is_honoured() -> bool {
+    for align in [16usize, 64, 512, 4096] {
+        let layout = Layout::from_size_align(64, align).unwrap();
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
+        if ptr.is_null() {
+            println!("       align {align} came back null");
+            return false;
+        }
+        let misaligned = ptr as usize % align;
+        unsafe { alloc::alloc::dealloc(ptr, layout) };
+        if misaligned != 0 {
+            println!("       align {align} came back {misaligned} bytes off");
+            return false;
+        }
+    }
+    true
+}
+
+/// Two live allocations never overlap.
+///
+/// Held all at once on purpose: checking them one at a time would pass against
+/// an allocator that returned the same block every time.
+fn test_allocations_do_not_overlap() -> bool {
+    const COUNT: usize = 256;
+    const SIZE: usize = 96;
+
+    let layout = Layout::from_size_align(SIZE, 8).unwrap();
+    let mut blocks: Vec<usize> = Vec::with_capacity(COUNT);
+    for _ in 0..COUNT {
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
+        if ptr.is_null() {
+            println!("       ran out after {} blocks", blocks.len());
+            for &address in &blocks {
+                unsafe { alloc::alloc::dealloc(address as *mut u8, layout) };
+            }
+            return false;
+        }
+        blocks.push(ptr as usize);
+    }
+
+    blocks.sort_unstable();
+    let overlapping = blocks.windows(2).any(|pair| pair[0] + SIZE > pair[1]);
+    for &address in &blocks {
+        unsafe { alloc::alloc::dealloc(address as *mut u8, layout) };
+    }
+
+    if overlapping {
+        println!("       two blocks overlap");
+        return false;
+    }
+    true
+}
+
+/// Asking for more than the heap holds returns null rather than faulting.
+///
+/// The allocator's job is to say no. Turning that into a panic is
+/// `handle_alloc_error`'s job, one layer up, and this checks the layer below it
+/// does not simply hand back a pointer past the end of the arena.
+fn test_exhaustion_returns_null() -> bool {
+    let layout = Layout::from_size_align(layout::HEAP_SIZE * 2, 8).unwrap();
+    let ptr = unsafe { alloc::alloc::alloc(layout) };
+    if ptr.is_null() {
+        return true;
+    }
+    // Do not free it: it was never a valid allocation to begin with.
+    println!("       an impossible request returned {ptr:?}");
+    false
+}
+
+/// A hole left by a free gets used again.
+///
+/// This is the case a bump allocator cannot pass and the reason it was replaced.
+/// `b` is held for the whole test so the hole `a` leaves is genuinely interior;
+/// freeing the most recent allocation is something even a bump allocator can
+/// unwind, and testing that would prove nothing.
+fn test_freed_memory_is_reused() -> bool {
+    let layout = Layout::from_size_align(512, 8).unwrap();
+    unsafe {
+        let a = alloc::alloc::alloc(layout);
+        let b = alloc::alloc::alloc(layout);
+        if a.is_null() || b.is_null() {
+            return false;
+        }
+        alloc::alloc::dealloc(a, layout);
+
+        let c = alloc::alloc::alloc(layout);
+        let reused = c == a;
+        alloc::alloc::dealloc(c, layout);
+        alloc::alloc::dealloc(b, layout);
+
+        if !reused {
+            println!("       freed {a:?}, then got {c:?} instead of it back");
+        }
+        reused
+    }
+}
+
+/// Three adjacent blocks freed become one block big enough for all three.
+///
+/// Without coalescing every one of these steps still succeeds -- the frees are
+/// recorded, the memory is available -- and the final allocation fails anyway,
+/// because it is three separate holes rather than one. That failure mode is
+/// what makes a free list without coalescing a slow leak instead of an
+/// allocator.
+fn test_coalescing_merges_neighbours() -> bool {
+    let small = Layout::from_size_align(1024, 8).unwrap();
+    let large = Layout::from_size_align(3072, 8).unwrap();
+
+    unsafe {
+        // A guard on each side, so the run being merged is interior and the
+        // test cannot be satisfied by the untouched tail of the heap.
+        let below = alloc::alloc::alloc(small);
+        let a = alloc::alloc::alloc(small);
+        let b = alloc::alloc::alloc(small);
+        let c = alloc::alloc::alloc(small);
+        let above = alloc::alloc::alloc(small);
+        if [below, a, b, c, above].iter().any(|p| p.is_null()) {
+            return false;
+        }
+
+        alloc::alloc::dealloc(a, small);
+        alloc::alloc::dealloc(b, small);
+        alloc::alloc::dealloc(c, small);
+
+        let merged = alloc::alloc::alloc(large);
+        let landed = merged == a;
+
+        alloc::alloc::dealloc(merged, large);
+        alloc::alloc::dealloc(below, small);
+        alloc::alloc::dealloc(above, small);
+
+        if !landed {
+            println!("       3 KiB landed at {merged:?}, not in the merged hole at {a:?}");
+        }
+        landed
+    }
+}
+
+/// Unmapping the last page of a region hands its page tables back.
+///
+/// Asks the frame allocator rather than the mapper's own counter, for the
+/// reason phase 2 chose a bitmap: `is_free` can answer about one specific
+/// frame, and a counter that says two were freed is exactly as convincing as
+/// the code that increments it.
+fn test_unmapping_frees_the_page_tables() -> bool {
+    let page = Page::containing(layout::SCRATCH_BASE);
+    let Some(frame) = memory::alloc() else {
+        return false;
+    };
+
+    let tables_before = memory::table_frames();
+    let free_before = memory::stats().free;
+    if unsafe { memory::map(page, frame, Flags::WRITABLE, Caching::WriteBack) }.is_err() {
+        memory::free(frame);
+        return false;
+    }
+    // A page directory and a page table, built to reach one page in an
+    // otherwise empty PML4 slot.
+    let built = memory::table_frames() - tables_before;
+
+    let returned = unsafe { memory::unmap(page) };
+    let freed = tables_before + built - memory::table_frames();
+    let free_after = memory::stats().free;
+    memory::free(frame);
+
+    if !matches!(returned, Ok(back) if back == frame) {
+        println!("       unmap returned {returned:?}");
+        return false;
+    }
+    // Built two, freed two, and the frame count is back where it started. The
+    // page's own frame is not part of that: it was taken before the count and
+    // is still held after it, because `unmap` hands the frame back to the
+    // caller rather than freeing it.
+    if built != 2 || freed != 2 || free_before != free_after {
+        println!("       built={built} freed={freed} free {free_before} -> {free_after}");
+        return false;
+    }
+    true
+}
+
 /// The RAM copy of the screen still matches the screen.
 ///
 /// Two halves, and the order matters. Scrolling first puts the two into
@@ -908,6 +1132,33 @@ pub fn run(machine: &Machine) -> ! {
         "frames: the bootloader's memory came back",
         test_the_bootloader_memory_came_back(machine),
     );
+    record("heap: a box round trips", test_a_box_round_trips());
+    record(
+        "heap: a vec survives reallocation",
+        test_a_vec_survives_reallocation(),
+    );
+    record("heap: alignment is honoured", test_alignment_is_honoured());
+    record(
+        "heap: allocations do not overlap",
+        test_allocations_do_not_overlap(),
+    );
+    record(
+        "heap: exhaustion returns null",
+        test_exhaustion_returns_null(),
+    );
+    record(
+        "heap: freed memory is reused",
+        test_freed_memory_is_reused(),
+    );
+    record(
+        "heap: coalescing merges neighbours",
+        test_coalescing_merges_neighbours(),
+    );
+    record(
+        "paging: unmapping frees the page tables",
+        test_unmapping_frees_the_page_tables(),
+    );
+
     record(
         "frames: the handoff came back",
         test_the_handoff_came_back(machine),
