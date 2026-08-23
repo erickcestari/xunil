@@ -10,6 +10,7 @@ use xnuil_boot_info::{BootInfo, MemoryKind, MemoryRegion};
 
 use crate::arch::x86_64::{cpu, trap};
 use crate::console::{self, framebuffer::Color};
+use crate::memory::{self, Frame};
 use crate::println;
 
 /// Print everything known about the machine and the handoff.
@@ -21,6 +22,7 @@ pub fn boot(boot_info: &BootInfo, serial_present: bool, verbose: bool) {
     report_cpu();
     report_handoff(boot_info);
     report_memory(boot_info, verbose);
+    report_frames();
     report_tables();
 }
 
@@ -143,6 +145,57 @@ fn report_memory(boot_info: &BootInfo, verbose: bool) {
     console::set_color(Color::CYAN);
     println!("  {:>13} {:>9}", "free now", human_size(usable));
     console::set_color(Color::WHITE);
+}
+
+/// What the frame allocator made of all that.
+///
+/// `free` lands a little under the `usable` total above: the difference is low
+/// memory and the bitmap's own frames, and being able to check that subtraction
+/// by eye is the point of printing both.
+fn report_frames() {
+    let stats = memory::stats();
+    let (bitmap, bitmap_bytes) = memory::bitmap_location();
+
+    println!();
+    println!("frame allocator");
+    println!(
+        "  bitmap        {:#018x} {:>9} ({} frames)",
+        bitmap.start().as_u64(),
+        human_size(bitmap_bytes),
+        bitmap_bytes / Frame::SIZE,
+    );
+    println!(
+        "  frames        {} total, {} free, {} used",
+        stats.total, stats.free, stats.used,
+    );
+    println!(
+        "  covering      {:>9}, {:>9} allocatable",
+        human_size(stats.total_bytes()),
+        human_size(stats.free_bytes()),
+    );
+
+    // Take a frame and give it back, the same way `report_tables` takes an
+    // `int3` on purpose: a boot that prints these numbers should also have
+    // proved that the thing behind them works, not just that it counted.
+    match memory::alloc() {
+        Some(frame) => {
+            let zeroed = unsafe {
+                core::slice::from_raw_parts(frame.start().as_mut_ptr::<u8>(), Frame::SIZE as usize)
+            }
+            .iter()
+            .all(|&byte| byte == 0);
+            let taken = !memory::is_free(frame);
+            memory::free(frame);
+            println!(
+                "  round trip    {:#018x} taken={} zeroed={} returned={}",
+                frame.start().as_u64(),
+                taken,
+                zeroed,
+                memory::is_free(frame),
+            );
+        }
+        None => println!("  round trip    FAILED: no free frames"),
+    }
 }
 
 const ALL_KINDS: [MemoryKind; 10] = [

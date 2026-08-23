@@ -13,6 +13,7 @@ mod arch;
 mod backtrace;
 mod console;
 mod drivers;
+mod memory;
 mod report;
 #[cfg(feature = "selftest")]
 #[macro_use]
@@ -48,6 +49,11 @@ extern "sysv64" fn kmain(boot_info: &'static BootInfo) -> ! {
     // From here on a fault is reported rather than fatal to the machine.
     unsafe { arch::x86_64::init(boot_info) };
 
+    // Deliberately after the IDT. A bug in a brand-new allocator that runs
+    // before there is a fault handler is a triple fault and a silent reboot;
+    // the same bug after it is a page fault with cr2 and a backtrace.
+    unsafe { memory::init(boot_info) };
+
     // The test build wants this context too -- a failing fault test is much
     // easier to read next to cr3 and the memory totals -- just without the
     // forty-line region dump.
@@ -60,7 +66,7 @@ extern "sysv64" fn kmain(boot_info: &'static BootInfo) -> ! {
     {
         println!();
         console::set_color(Color::YELLOW);
-        println!("phase 1 complete: halting.");
+        println!("phase 2 complete: halting.");
         console::set_color(Color::WHITE);
 
         cpu::halt_forever()
