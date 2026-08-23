@@ -129,6 +129,27 @@ unsafe extern "C" fn isr_common() {
         // rsp is the TrapFrame; pass it as the first argument.
         "mov rdi, rsp",
         "call {dispatch}",
+        "jmp {trap_return}",
+        dispatch = sym dispatch,
+        trap_return = sym trap_return,
+    )
+}
+
+/// Restore a [`TrapFrame`] and return from it.
+///
+/// Split out of `isr_common` rather than left inline, at the cost of one extra
+/// jump per interrupt, because there is about to be a second caller: phase 6
+/// gives a brand-new task a hand-built `TrapFrame` and starts it by returning
+/// *from* that frame. Everything about a task's initial state -- its entry
+/// point, its arguments, its stack, and the flags it starts with -- is then
+/// data in a struct rather than instructions in a trampoline, and it comes up
+/// through the same instructions every other interrupt returns through.
+///
+/// # Safety
+/// `rsp` must point at a complete `TrapFrame`.
+#[unsafe(naked)]
+pub unsafe extern "C" fn trap_return() -> ! {
+    naked_asm!(
         "pop r15",
         "pop r14",
         "pop r13",
@@ -148,7 +169,6 @@ unsafe extern "C" fn isr_common() {
         // about them and would otherwise treat the vector as the return address.
         "add rsp, 16",
         "iretq",
-        dispatch = sym dispatch,
     )
 }
 
