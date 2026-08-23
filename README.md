@@ -10,13 +10,13 @@ either binary links against.
 $ just run-kvm
 ```
 
-## What exists today (phase 4)
+## What exists today (phase 5)
 
 A UEFI application boots, loads the kernel off the ESP, and enters a higher-half
 kernel that then takes over completely: its own descriptor tables, its own frame
-allocator, its own page tables, and its own heap. By the time it halts, nothing
-the bootloader built is still in use — not even the handoff struct — and all of
-it is back on the pile:
+allocator, its own page tables, its own heap, and its own interrupt controller.
+By the time it halts, nothing the bootloader built is still in use — not even
+the handoff struct — interrupts are on, and a clock is running:
 
 ```
 xnuil bootloader (serial loopback ok)
@@ -63,11 +63,32 @@ heap
   in use          8.0 KiB after a 1024-element vec and a box
   box at        0xffffc00000300360   vec contents ok=true   live=4
 
+acpi
+  revision      2
+  tables        FACP APIC HPET MCFG WAET BGRT
+  local apic    0xfee00000   8259s present: true
+  cpus          1 (1 enabled)
+    acpi id 0   apic id 0
+  io apic 0     0xfec00000 covering gsi 0..
+  override      irq 0 -> gsi 2 flags 0x0000
+  override      irq 5 -> gsi 5 flags 0x000d
+
+time
+  source        local apic timer
+  apic timer    1000888000 Hz (bus clock, measured against the pit)
+  tsc           3305208400 Hz
+  tick          1000 Hz, 0 so far
+  uptime        47.347826ms
+
 descriptor tables
   cs 0x0008   ss 0x0010   rflags 0x00000082
+  local apic id 0 version 0x14, in service 0, errors 0x00000000
+  spurious 0   apic errors 0   unexpected 0
+  8259 remapped to 0x20/0x28, masks 0xff/0xff
   idt 256 vectors; int3 taken and returned (0 -> 1)
+  round trip    slept 20.00007ms for a requested 20ms, 20 ticks
 
-phase 4 complete: halting.
+phase 5 complete: halting.
 ```
 
 Everything goes to COM1 *and* to a framebuffer text console. That table is read
@@ -102,7 +123,7 @@ backtrace:
 |---|---|---|
 | `boot_info/` | The `#[repr(C)]` handoff ABI. Compiled into both binaries, so it cannot drift. | any |
 | `boot/` | UEFI application: our own protocol bindings, ELF loader, page-table builder. | `x86_64-unknown-uefi` |
-| `kernel/` | The kernel: descriptor tables, trap entry, frame allocator, page tables, heap, console, serial, spinlock. | `x86_64-unknown-none` |
+| `kernel/` | The kernel: descriptor tables, trap entry, frame allocator, page tables, heap, ACPI, local APIC, clock, console, serial, spinlock. | `x86_64-unknown-none` |
 
 The bootloader's `src/uefi/` is the interesting part: `EFI_BOOT_SERVICES`,
 `EFI_SYSTEM_TABLE`, GOP and the file protocols, declared field by field with
@@ -172,7 +193,11 @@ kmain (kernel/)
    |-- a 16 MiB heap, mapped once           <- `Vec` and `Box` work from here
    |-- copy the memory map into a Vec       <- the last read of the handoff
    |-- free the bootloader's 41.6 MiB, and then the handoff's own 8 KiB
-   `-- report CPU, machine, memory, frames, mappings and heap
+   |-- remap and mask the legacy 8259s     <- before anything can set IF
+   |-- parse the ACPI tables into Vecs     <- the MADT: cpus, io apics, overrides
+   |-- bring up the local APIC, calibrate its timer and the TSC against the PIT
+   |-- report everything measured          <- before the sti, so it survives one
+   `-- sti                                 <- and the self-tests run live
 ```
 
 Three details in there are load-bearing and easy to get wrong:
@@ -205,7 +230,8 @@ caveats. The short version:
 just              # build, stage an ESP, boot under OVMF
 just run-kvm      # same, hardware-accelerated
 just run mem=2G   # any recipe takes a memory size
-just test         # run the fault self-tests, exit 0 or non-zero
+just test         # run the self-tests, exit 0 or non-zero
+just test-pit     # the same suite, driven onto the 8259 + 8254 fallback
 just debug        # halted, gdb stub on :1234
 just sym <addr>   # resolve a backtrace address to file and line
 just info         # prove the two images have the right shape
@@ -219,9 +245,9 @@ directory through QEMU's `vvfat` driver instead.
 
 ## Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md). Next up: interrupts and time — masking
-the legacy PIC, parsing the ACPI MADT through the RSDP already in the handoff,
-bringing up the local APIC, and calibrating its timer against the PIT.
+See [docs/ROADMAP.md](docs/ROADMAP.md). Next up: tasks and context switching —
+a `Task` with its own kernel stack, `switch_to` in naked assembly, cooperative
+first and then preemption driven by the timer that now exists.
 
 ## Third-party content
 

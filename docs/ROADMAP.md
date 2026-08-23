@@ -218,20 +218,91 @@ Wants: freeing a `Vec`-sized run of frames back to back is still 512 separate
 `AcpiReclaimable` still is not — phase 5 parses those tables and can free them
 after.
 
-## Phase 5 — interrupts and time
+## Phase 5 — interrupts and time ✅
 
-Mask the legacy PIC, parse the ACPI MADT through the RSDP already in
-`BootInfo`, enable the local APIC, calibrate the LAPIC timer against the PIT,
-and provide `uptime()` / `sleep()`.
+`IF` is set. The legacy PIC is remapped and masked, the ACPI tables are parsed
+into memory the kernel owns, the local APIC is up, its timer is calibrated
+against the PIT, and `uptime()` / `sleep()` work. There is a full 8259 + 8254
+fallback and `just test-pit` runs the whole suite on it.
 
-> Keep an 8259 fallback — remap to 0x20/0x28, PIT mode 3. Thirty lines, and it
-> is what tells you whether a silent machine is an APIC bug or something else.
-> The spinlock in `kernel/src/sync.rs` needs an interrupt-disabling variant the
-> moment handlers can take locks.
+On QEMU: APIC bus clock 1.0009 GHz against a nominal 1 GHz, TSC 3.305 GHz
+against a host that is exactly that.
 
-Wants back: `cpu::enable_interrupts`, dropped in phase 1 for having no safe
-caller. The IDT already uses interrupt gates, so `IF` is handled correctly the
-moment this lands.
+> **Two clocks, and the tick is not the clock.** The APIC has one pending bit
+> per vector, so two expiries with `IF` clear collapse into one delivered
+> interrupt — the second tick is not late, it is gone. This is the phase that
+> turns interrupts on and also the phase that holds `IF` clear around a console
+> scroll, measured in phase 4 at 790k cycles under KVM and 32M under TCG. So
+> `uptime` reads the timestamp counter and `TICKS` answers a different question:
+> is the timer firing at all? Both are printed, because the gap between them is
+> the only symptom a missed end-of-interrupt produces.
+>
+> **End-of-interrupt is a property of the source, not the vector.** The fallback
+> delivers on the same vector 0x20 and wants the PIC told, not the APIC.
+> Acknowledging the wrong controller retires an unrelated in-service bit, and the
+> mismatch that follows pins the processor priority forever: everything at or
+> below it stops arriving, the machine keeps running, and nothing says so. Miss
+> a real one and you get there by a shorter route. The spurious vector gets no
+> acknowledgement at all — it sets no in-service bit, so an EOI there retires
+> somebody else's.
+>
+> **The order inside `apic::init` is load-bearing, and the error register is what
+> said so.** Masking the LVT entries before writing the spurious register — which
+> is what software-enables the APIC — printed `errors 0x00000080`, illegal
+> register address: while the APIC is software-disabled its LVT mask bits are
+> held set and not fully writable. Hardware enable, software enable, then
+> everything else. The same bit catches the other version of that mistake, since
+> not every LVT register exists: thermal monitoring arrived with the Pentium 4
+> and the corrected-machine-check entry with Nehalem, and the version register's
+> `Max LVT Entry` field is what says which are there.
+>
+> **Remap the PIC before masking it, and before the first `sti`.** The legacy
+> mapping puts the master's eight lines on vectors 8 through 15, on top of `#DF`
+> and friends — an IRQ0 there is delivered as a double fault and `dispatch`
+> believes it. Masking alone leaves two holes: something can arrive between the
+> two writes, and the 8259 answers a spurious acknowledge with base + 7 whether
+> or not that line is masked.
+>
+> **`options(nomem)` on `cli` and `sti` is the one option that breaks a lock.** It
+> lets the compiler move the guard's release store across them, and a release
+> store orders what came before it, never what comes after — so the window is
+> interrupts on with the lock still held. An `IrqSpinLockGuard` must also not
+> *own* a `SpinLockGuard`: `Drop::drop` runs before fields drop, so the `sti`
+> would fire while the lock was still held, every time.
+>
+> **PIT mode 1 is hardware-retriggerable.** Writing a count does not start it, so
+> a calibration polling for the output waits forever — which the harness reports
+> as a timeout and "the kernel never reported". Mode 0 starts on the count write.
+> Every poll in this phase carries a deadline for the same reason.
+>
+> **`sleep` spins rather than halting.** `hlt` waits for an interrupt, and the
+> likeliest bug here is one that stops interrupts arriving. Deleting the tick's
+> end-of-interrupt to check the tests could fail proved it: halting, the suite
+> died at the harness timeout; spinning, it fails in half a minute and names the
+> two cases. Phase 6 gets an idle task to yield to, which is when `hlt` is right.
+>
+> **Everything the ACPI tables are parsed out of is bytes, not structs.** An
+> XSDT's entries begin 36 bytes in and are eight wide, so half are not 8-byte
+> aligned, and reading one through a `u64` pointer is undefined in the way that
+> `lto = true` turns into a fault. Every table is checksummed too — one byte over
+> kilobytes is weak evidence of correctness and strong evidence against the
+> failure that happens, which is a pointer that led somewhere that was never a
+> table.
+>
+> **Nothing on the interrupt path allocates, prints, or takes a lock.** Ordinary
+> interrupts run on the interrupted stack, so the budget is a couple of hundred
+> bytes. The tick increments an atomic and writes one register.
+>
+> `just test-pit` reaches the fallback with `-machine q35,acpi=off` rather than a
+> cargo feature: OVMF still boots and still publishes an RSDP, but with no MADT
+> behind it — so the *real* fallback runs, in the same binary, instead of a
+> compile-time arm that would rot. It found a null dereference on its first run.
+
+Wants: the I/O APIC is parsed and reported but not programmed, which is what
+phase 8 needs for IRQ1. `AcpiReclaimable` is still not reclaimed, deliberately —
+the FADT lives there and phase 8 wants its `IAPC_BOOT_ARCH` bit to know whether
+there is an 8042 at all, so freeing it would delete the answer. x2APIC is
+detected and declined rather than used.
 
 ## Phase 6 — tasks and context switching
 

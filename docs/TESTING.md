@@ -36,6 +36,7 @@ just run-kvm          # hardware virtualisation
 just run-headless     # no window, serial only
 just run mem=2G       # every run recipe takes a memory size
 just test             # the self-tests; exits 0 or non-zero
+just test-pit         # the same suite on the 8259 + 8254 fallback
 just debug            # halted at reset, gdb stub on :1234
 just gdb              # attach to the above with kernel symbols
 just sym <addr>...    # resolve backtrace addresses to file and line
@@ -86,6 +87,13 @@ The evidence is in `build/qemu.log`:
 just debug          # in one terminal; it waits for gdb, press c in gdb or just quit gdb
 grep -n "check_exception\|Triple fault\|CPU Reset" build/qemu.log | head
 ```
+
+Since phase 5, `-d int` also logs every timer interrupt, which is a lot — but
+three shapes in it are worth recognising. No timer entries at all means the LVT
+is masked or the APIC was never enabled. Exactly one means the end-of-interrupt
+is missing, so the in-service bit is still set and the APIC will not deliver
+another. A storm means the calibration returned nonsense and the initial count
+is near zero.
 
 `-d cpu_reset` dumps the full register set at the reset. `RIP` points at the
 instruction *after* the one that faulted, which for this kernel is nearly always
@@ -166,15 +174,48 @@ $ just test
   [ ok ] heap: coalescing merges neighbours
   [ ok ] paging: unmapping frees the page tables
   [ ok ] frames: the handoff came back
+  [ ok ] interrupts: IF is set
+  [ ok ] sync: an irq lock restores the flag it found
+  [ ok ] acpi: the tables checksum
+  [ ok ] apic: the local apic is enabled and quiet
+  [ ok ] pic: the legacy controller is where it should be
+  [ ok ] timer: the tick advances
+  [ ok ] timer: uptime is monotonic
+  [ ok ] timer: sleep waits at least as long as asked
+  [ ok ] interrupts: nothing stray arrived
   [ ok ] console: the back buffer matches the screen
   [ .. ] #DF: stack overflow lands on IST1
   [ ok ] #DF: stack overflow lands on IST1
 
-  32 passed, 0 failed
+  41 passed, 0 failed
   PASS
 $ echo $?
 0
 ```
+
+Since phase 5 every one of these runs with interrupts on: `enable_interrupts`
+is called before `selftest::run` and after `report::boot`, so the report
+survives even if the `sti` is what kills the machine, and the suite then acts as
+the regression test for the whole phase.
+
+## Testing the fallback
+
+```sh
+just test-pit
+```
+
+Runs the identical suite with `-machine q35,acpi=off`. OVMF still boots and
+still publishes an RSDP, but there is no MADT behind it — so the kernel finds no
+local APIC description and takes the 8259 + 8254 path. That is the *real*
+fallback, in the same binary, rather than a `#[cfg]` arm that would stop
+compiling three phases from now with nothing to notice.
+
+Both have to pass. A green `just test` with a broken fallback is precisely what
+the fallback exists to prevent, and this is not hypothetical: the first
+`test-pit` run page-faulted with `cr2 0x390`, because the calibration read the
+APIC's timer register unconditionally and on that path it was never mapped.
+
+Note the two share `build/esp/xnuil/kernel.elf` and cannot run concurrently.
 
 The first five `paging:` cases were written one commit *before* the kernel built
 an address space of its own, so they ran against the bootloader's tables first.
@@ -261,6 +302,20 @@ repeating because the bug is so easy to write. Delete the `invlpg` from
 Everything up to the last step passes. The entry really was cleared, and
 `translate` really does say the page is gone — the stale TLB entry is simply
 still answering. Only touching the address catches it.
+
+Phase 5's cases were checked the same way. An unconditional `sti` in the
+`IrqSpinLock` guard turns `sync: an irq lock restores the flag it found` red on
+its second half — the half that takes the lock with interrupts *already* off and
+requires them still off afterwards.
+
+Deleting the tick handler's end-of-interrupt turns `timer: the tick advances`
+and `timer: sleep waits at least as long as asked` red. That one is worth doing
+once, because of what it looked like before `sleep` stopped halting: exactly one
+timer interrupt is ever delivered, the in-service bit stays set, and a `sleep`
+that `hlt`s waits for something that is never coming. The suite died at
+`timeout 120` and reported "the kernel never reported", which says nothing about
+what went wrong. With `sleep` spinning it fails in half a minute and names both
+cases.
 
 The others: mapping the kernel image `PRESENT|WRITABLE` in the bootloader turns
 two permission cases red and names the pages; extending the stack mapping one

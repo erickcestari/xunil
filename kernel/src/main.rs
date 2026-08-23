@@ -5,8 +5,9 @@
 //! the descriptor tables, so a mistake produces a register dump instead of a
 //! reboot; phase 2 the physical frames; phase 3 the page tables themselves; and
 //! phase 4 a heap, at which point nothing the bootloader built is still in use
-//! -- not even the handoff struct -- and all of it is back on the pile. A
-//! scheduler and userspace land on top of that.
+//! -- not even the handoff struct -- and all of it is back on the pile. Phase 5
+//! sets `IF` and gives the kernel a clock. A scheduler and userspace land on
+//! top of that.
 
 #![no_std]
 #![no_main]
@@ -160,7 +161,7 @@ fn run(machine: Machine) -> ! {
     {
         println!();
         console::set_color(Color::YELLOW);
-        println!("phase 4 complete: halting.");
+        println!("phase 5 complete: halting.");
         console::set_color(Color::WHITE);
 
         cpu::halt_forever()
