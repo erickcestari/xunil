@@ -133,6 +133,11 @@ pub fn has_nx() -> bool {
     unsafe { cpuid(0x8000_0001) }.3 & (1 << 20) != 0
 }
 
+/// Does this CPU have a local APIC? CPUID leaf 1, EDX bit 9.
+pub fn has_apic() -> bool {
+    unsafe { cpuid(1) }.3 & (1 << 9) != 0
+}
+
 /// Does this CPU implement the page attribute table? CPUID leaf 1, EDX bit 16.
 pub fn has_pat() -> bool {
     unsafe { cpuid(1) }.3 & (1 << 16) != 0

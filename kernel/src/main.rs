@@ -121,6 +121,10 @@ fn run(machine: Machine) -> ! {
         println!("  acpi: unreadable ({error:?}); the pit fallback will be used");
     }
 
+    if let Err(error) = unsafe { arch::x86_64::apic::init(acpi::local_apic_address()) } {
+        println!("  apic: not usable ({error:?}); the pit fallback will be used");
+    }
+
     // The test build wants this context too -- a failing fault test is much
     // easier to read next to cr3 and the memory totals -- just without the
     // forty-line region dump.

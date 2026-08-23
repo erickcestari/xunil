@@ -14,6 +14,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::acpi;
+use crate::arch::x86_64::apic;
 use crate::heap;
 use crate::layout;
 use crate::machine::Machine;
@@ -225,6 +226,18 @@ fn report_tables() {
         cpu::read_ss(),
         cpu::read_rflags(),
     );
+
+    if apic::is_enabled() {
+        println!(
+            "  local apic id {} version {:#04x}, in service {}, errors {:#010x}",
+            apic::id(),
+            apic::version(),
+            apic::in_service(),
+            apic::errors(),
+        );
+    } else {
+        println!("  local apic    not in use");
+    }
 
     let (master, slave) = crate::arch::x86_64::pic::masks();
     println!(

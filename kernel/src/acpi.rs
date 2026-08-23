@@ -158,6 +158,11 @@ pub fn with<R>(f: impl FnOnce(&Tables) -> R) -> Option<R> {
     TABLES.lock().as_ref().map(f)
 }
 
+/// Where the local APIC's registers are, according to the firmware.
+pub fn local_apic_address() -> Option<u64> {
+    with(|tables| tables.madt.as_ref().map(|madt| madt.local_apic)).flatten()
+}
+
 /// Walk the tables and copy out what the kernel cares about.
 ///
 /// # Safety
