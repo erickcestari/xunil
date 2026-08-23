@@ -11,11 +11,12 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use xnuil_boot_info::{BootInfo, MemoryKind};
+use xnuil_boot_info::MemoryKind;
 
 use crate::arch::x86_64::{gdt, qemu, trap};
 use crate::console::{self, framebuffer::Color};
 use crate::layout;
+use crate::machine::Machine;
 use crate::memory::addr::PhysAddr;
 use crate::memory::paging::AddressSpace;
 use crate::memory::table::{Caching, Flags, PageSize};
@@ -343,7 +344,7 @@ fn test_allocations_are_distinct() -> bool {
 /// allocation starts at 1 MiB and the bitmap lives at 24 MiB, so a batch of a
 /// thousand frames never came close, and deleting the bitmap's own reservation
 /// left every test still passing.
-fn test_reservations_hold(boot_info: &BootInfo) -> bool {
+fn test_reservations_hold(machine: &Machine) -> bool {
     let (bitmap, bitmap_bytes) = memory::bitmap_location();
     let mut ok = true;
 
@@ -370,8 +371,8 @@ fn test_reservations_hold(boot_info: &BootInfo) -> bool {
     );
     check_reserved(
         "the kernel image",
-        boot_info.kernel_phys_base,
-        boot_info.kernel_phys_base + boot_info.kernel_size,
+        machine.kernel_phys_base,
+        machine.kernel_phys_base + machine.kernel_size,
     );
 
     ok
@@ -450,23 +451,23 @@ fn test_image_is_w_xor_x() -> bool {
 
 /// The image is one contiguous physical block, so the whole mapping is a single
 /// offset. `memory::paging` rebuilds it on exactly that assumption.
-fn test_image_translates_to_its_physical_base(boot_info: &BootInfo) -> bool {
+fn test_image_translates_to_its_physical_base(machine: &Machine) -> bool {
     let space = space();
     let (start, end) = layout::kernel();
 
-    if end.as_u64() - start.as_u64() != boot_info.kernel_size {
+    if end.as_u64() - start.as_u64() != machine.kernel_size {
         println!(
             "       linker says {:#x} bytes, the handoff says {:#x}",
             end.as_u64() - start.as_u64(),
-            boot_info.kernel_size,
+            machine.kernel_size,
         );
         return false;
     }
 
     let mut page = Page::containing(start);
     while page.start().as_u64() < end.as_u64() {
-        let offset = page.start().as_u64() - boot_info.kernel_virt_base;
-        let expected = boot_info.kernel_phys_base + offset;
+        let offset = page.start().as_u64() - machine.kernel_virt_base;
+        let expected = machine.kernel_phys_base + offset;
         match space.translate(page.start()) {
             Some(t) if t.phys.as_u64() == expected => {}
             other => {
@@ -483,9 +484,9 @@ fn test_image_translates_to_its_physical_base(boot_info: &BootInfo) -> bool {
 /// The guard page below the kernel stack is unmapped, and the stack above it is
 /// not. Without the second half this passes on an address space where the stack
 /// itself went missing.
-fn test_stack_has_a_guard_page(boot_info: &BootInfo) -> bool {
+fn test_stack_has_a_guard_page(machine: &Machine) -> bool {
     let space = space();
-    let (low, _) = boot_info.kernel_stack_range();
+    let (low, _) = machine.kernel_stack_range();
 
     let guard = VirtAddr::new(low - Page::SIZE);
     if let Some(t) = space.translate(guard) {
@@ -506,7 +507,7 @@ fn test_stack_has_a_guard_page(boot_info: &BootInfo) -> bool {
 ///
 /// `PhysAddr::as_mut_ptr` is this arithmetic without the page tables to check
 /// it against; the frame allocator has been trusting it since phase 2.
-fn test_direct_map_translates_to_itself(boot_info: &BootInfo) -> bool {
+fn test_direct_map_translates_to_itself(machine: &Machine) -> bool {
     let space = space();
     let (bitmap, _) = memory::bitmap_location();
 
@@ -515,10 +516,10 @@ fn test_direct_map_translates_to_itself(boot_info: &BootInfo) -> bool {
     let mut samples = [0u64; 3];
     samples[0] = 0;
     samples[1] = bitmap.start().as_u64();
-    samples[2] = boot_info.framebuffer.address - boot_info.physical_memory_offset;
+    samples[2] = machine.framebuffer.address - machine.physical_memory_offset;
 
     for phys in samples {
-        let virt = VirtAddr::new(boot_info.physical_memory_offset + phys);
+        let virt = VirtAddr::new(machine.physical_memory_offset + phys);
         match space.translate(virt) {
             Some(t) if t.phys.as_u64() == phys && !t.flags.contains(Flags::EXECUTABLE) => {}
             other => {
@@ -537,8 +538,8 @@ fn test_direct_map_translates_to_itself(boot_info: &BootInfo) -> bool {
 /// address, because that one was mapped *and executable* until this phase --
 /// so a stale identity map would still have it, where an address picked at
 /// random might have been unmapped all along.
-fn test_the_identity_map_is_gone(boot_info: &BootInfo) -> bool {
-    let low = boot_info.kernel_phys_base;
+fn test_the_identity_map_is_gone(machine: &Machine) -> bool {
+    let low = machine.kernel_phys_base;
     if let Some(t) = memory::translate(VirtAddr::new(low)) {
         println!("       {low:#018x} still translates to {t:?}");
         return false;
@@ -565,11 +566,11 @@ fn test_the_identity_map_is_gone(boot_info: &BootInfo) -> bool {
 ///
 /// Without this the permissions on the image mapping are decorative: the same
 /// bytes are reachable, and writable, at `phys + PHYSICAL_MEMORY_OFFSET`.
-fn test_the_image_alias_is_read_only(boot_info: &BootInfo) -> bool {
+fn test_the_image_alias_is_read_only(machine: &Machine) -> bool {
     let mut offset = 0u64;
-    while offset < boot_info.kernel_size {
+    while offset < machine.kernel_size {
         let addr =
-            VirtAddr::new(boot_info.physical_memory_offset + boot_info.kernel_phys_base + offset);
+            VirtAddr::new(machine.physical_memory_offset + machine.kernel_phys_base + offset);
         match memory::translate(addr) {
             Some(t) if !t.flags.contains(Flags::WRITABLE) => {}
             other => {
@@ -636,9 +637,9 @@ fn test_map_write_unmap_fault() -> bool {
 /// Uses a direct-map address a long way from anything this phase has already
 /// split, and re-applies the permissions the page already had, so the split is
 /// the only observable change and there is nothing to put back.
-fn test_splitting_keeps_the_neighbours(boot_info: &BootInfo) -> bool {
+fn test_splitting_keeps_the_neighbours(machine: &Machine) -> bool {
     const SAMPLE: u64 = 4 * 1024 * 1024;
-    let base = VirtAddr::new(boot_info.physical_memory_offset + SAMPLE);
+    let base = VirtAddr::new(machine.physical_memory_offset + SAMPLE);
     let page = Page::containing(base);
 
     let Some(before) = memory::translate(base) else {
@@ -678,19 +679,19 @@ fn test_splitting_keeps_the_neighbours(boot_info: &BootInfo) -> bool {
 
 /// The framebuffer is write-combining, and at 4 KiB rather than a 2 MiB
 /// rounding that would drag its neighbours along.
-fn test_the_framebuffer_is_write_combining(boot_info: &BootInfo) -> bool {
-    if !boot_info.framebuffer.is_present() {
+fn test_the_framebuffer_is_write_combining(machine: &Machine) -> bool {
+    if !machine.framebuffer.is_present() {
         return true;
     }
     if !memory::table::pat_available() {
         // Honest rather than green: without PAT there is no WC to check.
         println!("       this cpu has no PAT; the mapping degrades to uncached");
         return matches!(
-            memory::translate(VirtAddr::new(boot_info.framebuffer.address)),
+            memory::translate(VirtAddr::new(machine.framebuffer.address)),
             Some(t) if t.caching == Caching::Uncached
         );
     }
-    match memory::translate(VirtAddr::new(boot_info.framebuffer.address)) {
+    match memory::translate(VirtAddr::new(machine.framebuffer.address)) {
         Some(t) if t.caching == Caching::WriteCombining && t.size == PageSize::Size4KiB => true,
         other => {
             println!("       the framebuffer is {other:?}");
@@ -704,8 +705,8 @@ fn test_the_framebuffer_is_write_combining(boot_info: &BootInfo) -> bool {
 /// Walks the ranges rather than allocating and hoping to land in one, for the
 /// reason docs/TESTING.md records about the reservation test: allocation starts
 /// low and the bootloader's memory is at 470 MiB, so sampling never reaches it.
-fn test_the_bootloader_memory_came_back(boot_info: &BootInfo) -> bool {
-    let regions = unsafe { boot_info.regions() };
+fn test_the_bootloader_memory_came_back(machine: &Machine) -> bool {
+    let regions = &machine.regions;
     let covered = memory::stats().total;
     let mut checked = 0usize;
 
@@ -741,41 +742,47 @@ fn test_the_bootloader_memory_came_back(boot_info: &BootInfo) -> bool {
     true
 }
 
-/// ...and the handoff itself was spared.
+/// ...and this time the handoff came back with it.
 ///
-/// `BootInfo` memory looks exactly like `Bootloader` memory to anything that
-/// does not check the kind, and the kernel is still reading it.
-fn test_the_handoff_survived_the_reclaim(boot_info: &BootInfo) -> bool {
-    let mut ok = true;
-    let mut check = |name: &str, virt: u64, len: u64| {
-        let phys = virt - boot_info.physical_memory_offset;
-        let first = Frame::containing(PhysAddr::new(phys)).index();
-        let last = Frame::containing(PhysAddr::new(phys + len - 1)).index();
-        for index in first..=last {
-            if memory::is_free(Frame::from_index(index)) {
-                println!(
-                    "       {name}: {:?} was freed and is still in use",
-                    Frame::from_index(index)
-                );
-                ok = false;
-            }
-        }
-    };
+/// The inverse of what this case asserted in phase 3, and the inversion is the
+/// record of the design changing: `BootInfo` memory could not be freed while
+/// the kernel was still reading it, and now the kernel is not.
+///
+/// The obvious mistake would be to check by reading through the old pointer and
+/// seeing whether it still looks right. It would: releasing a frame clears a
+/// bit and nothing else, so the struct sits there intact until something else
+/// allocates it. Asking the bitmap is the only question with a real answer.
+fn test_the_handoff_came_back(machine: &Machine) -> bool {
+    let covered = memory::stats().total;
+    let mut checked = 0usize;
 
-    check(
-        "boot info",
-        boot_info as *const BootInfo as u64,
-        size_of::<BootInfo>() as u64,
-    );
-    check(
-        "the region array",
-        boot_info.regions_ptr,
-        boot_info.regions_len * size_of::<xnuil_boot_info::MemoryRegion>() as u64,
-    );
-    ok
+    for region in machine
+        .regions
+        .iter()
+        .filter(|region| region.kind == MemoryKind::BootInfo)
+    {
+        let first = Frame::containing(PhysAddr::new(region.start).align_up(Frame::SIZE)).index();
+        let last = Frame::containing(PhysAddr::new(region.end))
+            .index()
+            .min(covered);
+        for index in first..last {
+            let frame = Frame::from_index(index);
+            if !memory::is_free(frame) {
+                println!("       {frame:?} in a boot info region is still in use");
+                return false;
+            }
+            checked += 1;
+        }
+    }
+
+    if checked == 0 {
+        println!("       no boot info frames found at all, which cannot be right");
+        return false;
+    }
+    true
 }
 
-pub fn run(boot_info: &BootInfo) -> ! {
+pub fn run(machine: &Machine) -> ! {
     println!();
     println!("kernel self-tests");
 
@@ -809,7 +816,7 @@ pub fn run(boot_info: &BootInfo) -> ! {
     );
     record(
         "frames: nothing reserved is handed out",
-        test_reservations_hold(boot_info),
+        test_reservations_hold(machine),
     );
 
     record(
@@ -822,23 +829,23 @@ pub fn run(boot_info: &BootInfo) -> ! {
     );
     record(
         "paging: the image translates to its physical base",
-        test_image_translates_to_its_physical_base(boot_info),
+        test_image_translates_to_its_physical_base(machine),
     );
     record(
         "paging: the stack sits above an unmapped guard page",
-        test_stack_has_a_guard_page(boot_info),
+        test_stack_has_a_guard_page(machine),
     );
     record(
         "paging: the direct map translates to itself",
-        test_direct_map_translates_to_itself(boot_info),
+        test_direct_map_translates_to_itself(machine),
     );
     record(
         "paging: the identity map is gone",
-        test_the_identity_map_is_gone(boot_info),
+        test_the_identity_map_is_gone(machine),
     );
     record(
         "paging: the image alias in the direct map is read-only",
-        test_the_image_alias_is_read_only(boot_info),
+        test_the_image_alias_is_read_only(machine),
     );
     record(
         "paging: map, write, unmap, fault",
@@ -846,19 +853,19 @@ pub fn run(boot_info: &BootInfo) -> ! {
     );
     record(
         "paging: splitting 2 MiB keeps the neighbours",
-        test_splitting_keeps_the_neighbours(boot_info),
+        test_splitting_keeps_the_neighbours(machine),
     );
     record(
         "paging: the framebuffer is write-combining",
-        test_the_framebuffer_is_write_combining(boot_info),
+        test_the_framebuffer_is_write_combining(machine),
     );
     record(
         "frames: the bootloader's memory came back",
-        test_the_bootloader_memory_came_back(boot_info),
+        test_the_bootloader_memory_came_back(machine),
     );
     record(
-        "frames: the handoff survived the reclaim",
-        test_the_handoff_survived_the_reclaim(boot_info),
+        "frames: the handoff came back",
+        test_the_handoff_came_back(machine),
     );
 
     // Terminal by nature: there is no returning from a stack overflow, so this

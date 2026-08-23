@@ -6,7 +6,7 @@
 
 use core::sync::atomic::Ordering;
 
-use xnuil_boot_info::{BootInfo, MemoryKind, MemoryRegion};
+use xnuil_boot_info::{MemoryKind, MemoryRegion};
 
 use crate::arch::x86_64::{cpu, trap};
 use crate::console::{self, framebuffer::Color};
@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 use crate::heap;
 use crate::layout;
+use crate::machine::Machine;
 use crate::memory::table::{Caching, Flags};
 use crate::memory::{self, Frame, Page, VirtAddr};
 use crate::println;
@@ -25,13 +26,13 @@ use crate::println;
 /// that the test build does not want but the totals below it still are.
 /// `reclaimed` is what `memory::reclaim` recovered, which the totals above it
 /// cannot show: the region list still calls that memory `bootloader`.
-pub fn boot(boot_info: &BootInfo, serial_present: bool, reclaimed: usize, verbose: bool) {
-    banner(serial_present);
+pub fn boot(machine: &Machine, reclaimed: usize, handoff: usize, verbose: bool) {
+    banner(machine.serial_present);
     report_cpu();
-    report_handoff(boot_info);
-    report_memory(boot_info, verbose);
-    report_frames(reclaimed);
-    report_paging(boot_info);
+    report_handoff(machine);
+    report_memory(machine, verbose);
+    report_frames(reclaimed, handoff);
+    report_paging(machine);
     report_heap();
     report_tables();
 }
@@ -42,7 +43,7 @@ pub fn boot(boot_info: &BootInfo, serial_present: bool, reclaimed: usize, verbos
 /// Reporting the mapping by walking it is the point: the numbers above come
 /// from the handoff, and these come from `cr3`. When they disagree, one of them
 /// is a bug, and until this existed there was no way to see which.
-fn report_paging(boot_info: &BootInfo) {
+fn report_paging(machine: &Machine) {
     println!();
     println!("address space");
     println!(
@@ -61,25 +62,22 @@ fn report_paging(boot_info: &BootInfo) {
         describe(section.name, section.start);
     }
 
-    let (stack_low, _) = boot_info.kernel_stack_range();
+    let (stack_low, _) = machine.kernel_stack_range();
     describe("stack", VirtAddr::new(stack_low));
     describe("guard", VirtAddr::new(stack_low - Page::SIZE));
-    describe(
-        "direct map",
-        VirtAddr::new(boot_info.physical_memory_offset),
-    );
-    if boot_info.framebuffer.is_present() {
-        describe("framebuffer", VirtAddr::new(boot_info.framebuffer.address));
+    describe("direct map", VirtAddr::new(machine.physical_memory_offset));
+    if machine.framebuffer.is_present() {
+        describe("framebuffer", VirtAddr::new(machine.framebuffer.address));
     }
     // Physical zero is never mapped -- the allocator reserves it -- so ask about
     // the kernel's own physical base instead. Present here means the identity
     // map is still live.
-    describe("identity", VirtAddr::new(boot_info.kernel_phys_base));
+    describe("identity", VirtAddr::new(machine.kernel_phys_base));
     // The kernel's own text, seen through the direct map. Read-only, or the
     // permissions on the mapping above it are decorative.
     describe(
         "image alias",
-        VirtAddr::new(boot_info.physical_memory_offset + boot_info.kernel_phys_base),
+        VirtAddr::new(machine.physical_memory_offset + machine.kernel_phys_base),
     );
 
     report_round_trip();
@@ -200,24 +198,24 @@ fn report_cpu() {
     );
 }
 
-fn report_handoff(boot_info: &BootInfo) {
+fn report_handoff(machine: &Machine) {
     println!();
     println!("handoff");
     println!(
         "  direct map    {:#018x} covering {:#x}",
-        boot_info.physical_memory_offset, boot_info.max_phys,
+        machine.physical_memory_offset, machine.max_phys,
     );
     println!(
         "  kernel        {:#018x} -> phys {:#018x} ({} KiB)",
-        boot_info.kernel_virt_base,
-        boot_info.kernel_phys_base,
-        boot_info.kernel_size / 1024,
+        machine.kernel_virt_base,
+        machine.kernel_phys_base,
+        machine.kernel_size / 1024,
     );
-    println!("  stack top     {:#018x}", boot_info.kernel_stack_top);
-    println!("  rsdp          {:#018x}", boot_info.rsdp_addr);
-    println!("  system table  {:#018x}", boot_info.uefi_system_table);
+    println!("  stack top     {:#018x}", machine.kernel_stack_top);
+    println!("  rsdp          {:#018x}", machine.rsdp_addr);
+    println!("  system table  {:#018x}", machine.uefi_system_table);
 
-    let fb = &boot_info.framebuffer;
+    let fb = &machine.framebuffer;
     if fb.is_present() {
         println!(
             "  framebuffer   {:#018x} {}x{} stride {} ({} KiB)",
@@ -236,8 +234,8 @@ fn report_handoff(boot_info: &BootInfo) {
     }
 }
 
-fn report_memory(boot_info: &BootInfo, verbose: bool) {
-    let regions = unsafe { boot_info.regions() };
+fn report_memory(machine: &Machine, verbose: bool) {
+    let regions = &machine.regions;
 
     println!();
     println!("memory map ({} regions)", regions.len());
@@ -277,7 +275,7 @@ fn report_memory(boot_info: &BootInfo, verbose: bool) {
 /// `free` lands a little under the `usable` total above: the difference is low
 /// memory and the bitmap's own frames, and being able to check that subtraction
 /// by eye is the point of printing both.
-fn report_frames(reclaimed: usize) {
+fn report_frames(reclaimed: usize, handoff: usize) {
     let stats = memory::stats();
     let (bitmap, bitmap_bytes) = memory::bitmap_location();
 
@@ -302,6 +300,10 @@ fn report_frames(reclaimed: usize) {
     println!(
         "  reclaimed     {:>9} from the bootloader and its page tables",
         human_size(reclaimed as u64 * Frame::SIZE),
+    );
+    println!(
+        "                {:>9} from the handoff, once it was copied out",
+        human_size(handoff as u64 * Frame::SIZE),
     );
     console::set_color(Color::WHITE);
 
@@ -389,8 +391,10 @@ fn total_of(regions: &[MemoryRegion], kind: MemoryKind) -> u64 {
 
 /// Byte counts as `NNN unit`, written into a small fixed buffer.
 ///
-/// Returns a `Display` rather than a `&str` because there is no allocator and
-/// no sensible place to hang the storage; formatting on demand sidesteps both.
+/// Returns a `Display` rather than a `String` even now that there is a heap:
+/// the caller is always a `println!` that would drop it a line later, so an
+/// allocation would exist only to be thrown away. Formatting on demand
+/// sidesteps it.
 fn human_size(bytes: u64) -> impl core::fmt::Display {
     struct Human(u64);
     impl core::fmt::Display for Human {

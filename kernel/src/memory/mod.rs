@@ -12,7 +12,7 @@ pub mod frame;
 pub mod paging;
 pub mod table;
 
-use xnuil_boot_info::{BootInfo, MemoryKind};
+use xnuil_boot_info::{BootInfo, MemoryKind, MemoryRegion};
 
 pub use addr::{Frame, Page, VirtAddr};
 pub use frame::Stats;
@@ -87,19 +87,20 @@ pub fn bitmap_location() -> (Frame, u64) {
 /// Calling this before `paging::init` cannot get past `kernel_root`, and
 /// calling it after something else moved `cr3` cannot get past the assert.
 ///
-/// `MemoryKind::BootInfo` is deliberately *not* in this list. It holds the
-/// `BootInfo` and the region array that this very function is iterating, and
-/// releasing a frame does not zero it -- so the loop would survive, and the
-/// corruption would arrive later from an unrelated `alloc`. Those frames come
-/// back in phase 4, once there is a heap to copy the map into.
-pub fn reclaim(boot_info: &BootInfo) -> usize {
+/// `MemoryKind::BootInfo` is not in this list; [`reclaim_handoff`] is where
+/// that goes, once the caller has stopped reading it.
+///
+/// `regions` is the kernel's own copy, not the bootloader's array. That is what
+/// makes the phase 3 bug unwriteable rather than merely fixed: the list being
+/// iterated is on the heap, and the memory being freed is what it was copied
+/// out of.
+pub fn reclaim(regions: &[MemoryRegion]) -> usize {
     assert_eq!(
         kernel_root(),
         Frame::containing(addr::PhysAddr::new(crate::arch::x86_64::cpu::read_cr3())),
         "reclaim before the kernel owns cr3",
     );
 
-    let regions = unsafe { boot_info.regions() };
     let recovered = with(|allocator| {
         allocator.reclaim(regions, MemoryKind::Bootloader)
             + allocator.reclaim(regions, MemoryKind::PageTables)
@@ -110,6 +111,31 @@ pub fn reclaim(boot_info: &BootInfo) -> usize {
     assert!(
         !is_free(kernel_root()),
         "the reclaim freed the kernel's own pml4",
+    );
+    recovered
+}
+
+/// Give back the memory the handoff itself arrived in.
+///
+/// Separate from [`reclaim`] because it is a different claim. That one says the
+/// bootloader is finished with; this one says *the kernel* is finished
+/// reading, which no amount of inspecting the memory map can establish. See
+/// `crate::machine`, and the `bring_up` / `run` split that makes it true.
+///
+/// A stale read afterwards does not fault. Releasing a frame only clears a bit,
+/// so the struct is still sitting there, still correct, until something else
+/// allocates it -- and once that happens `regions_len` reads as zero and the
+/// kernel decides the machine has no memory map rather than crashing.
+pub fn reclaim_handoff(regions: &[MemoryRegion]) -> usize {
+    let recovered = with(|allocator| allocator.reclaim(regions, MemoryKind::BootInfo));
+
+    // `regions` is a `Vec` on the heap, and the heap is mapped out of frames
+    // this allocator handed out. A region list that mislabelled one of them
+    // would have just freed the memory this slice lives in.
+    let heap = translate(crate::layout::HEAP_BASE).expect("the heap is not mapped");
+    assert!(
+        !is_free(heap.frame),
+        "the handoff reclaim freed a frame the heap is using",
     );
     recovered
 }

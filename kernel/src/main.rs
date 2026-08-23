@@ -21,6 +21,7 @@ mod console;
 mod drivers;
 mod heap;
 mod layout;
+mod machine;
 mod memory;
 mod report;
 #[cfg(feature = "selftest")]
@@ -33,11 +34,26 @@ use xnuil_boot_info::BootInfo;
 use arch::x86_64::cpu;
 #[cfg(not(feature = "selftest"))]
 use console::framebuffer::Color;
+use machine::Machine;
 
 /// Entry point. The bootloader `jmp`s here with a [`BootInfo`] in `rdi`, on a
 /// stack whose next page down is deliberately unmapped.
+///
+/// Two lines, and the split is load-bearing rather than tidy. `&'static
+/// BootInfo` is `Copy`: it cannot be moved out of a scope, dropped, or shadowed
+/// in any way the compiler will police, so "we are finished with the handoff"
+/// is not something a comment can enforce. [`run`] does not take one, and that
+/// is the enforcement -- by the time it starts, reading the handoff is not a
+/// mistake anyone can make, because there is nothing to read it through.
 #[unsafe(no_mangle)]
 extern "sysv64" fn kmain(boot_info: &'static BootInfo) -> ! {
+    let machine = bring_up(boot_info);
+    run(machine)
+}
+
+/// Everything that is allowed to read the handoff, ending with copying the
+/// parts worth keeping out of it.
+fn bring_up(boot_info: &'static BootInfo) -> Machine {
     // Interrupts are already off — the firmware handoff guarantees it — but
     // there is no IDT yet, so make the assumption explicit rather than inherited.
     cpu::disable_interrupts();
@@ -69,32 +85,36 @@ extern "sysv64" fn kmain(boot_info: &'static BootInfo) -> ! {
     println!("paging");
     unsafe { memory::paging::init(boot_info) };
 
-    // Only now: until cr3 moved, the bootloader's page tables were both in this
-    // memory and in use.
     // The mapper exists, so the heap can have somewhere to live. Nothing above
     // this line is allowed to allocate.
     unsafe { heap::init() };
 
-    let reclaimed = memory::reclaim(boot_info);
+    // The last read of the handoff, and the first `Vec` in the kernel.
+    unsafe { Machine::adopt(boot_info, serial_present) }
+}
+
+/// Everything after, with no way to reach the handoff.
+fn run(machine: Machine) -> ! {
+    // Only now: until cr3 moved, the bootloader's page tables were both in this
+    // memory and in use.
+    let reclaimed = memory::reclaim(&machine.regions);
+    // And only now for this one: the region list being iterated is the kernel's
+    // own copy, and the memory being freed is what it was copied out of.
+    let handoff = memory::reclaim_handoff(&machine.regions);
 
     // The test build wants this context too -- a failing fault test is much
     // easier to read next to cr3 and the memory totals -- just without the
     // forty-line region dump.
-    report::boot(
-        boot_info,
-        serial_present,
-        reclaimed,
-        !cfg!(feature = "selftest"),
-    );
+    report::boot(&machine, reclaimed, handoff, !cfg!(feature = "selftest"));
 
     #[cfg(feature = "selftest")]
-    selftest::run(boot_info);
+    selftest::run(&machine);
 
     #[cfg(not(feature = "selftest"))]
     {
         println!();
         console::set_color(Color::YELLOW);
-        println!("phase 3 complete: halting.");
+        println!("phase 4 complete: halting.");
         console::set_color(Color::WHITE);
 
         cpu::halt_forever()
