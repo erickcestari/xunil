@@ -739,9 +739,18 @@ fn preflight(new: &AddressSpace, live: &AddressSpace, boot_info: &BootInfo) -> b
     let rsp = cpu::read_rsp();
 
     let sections = crate::layout::sections();
+    // A fixed array because this runs before there is a heap -- and because a
+    // pre-flight that allocated could fail for a reason unrelated to the thing
+    // it is checking. The assert is the price: adding a twelfth requirement
+    // without growing this would silently stop checking one of them, and the
+    // whole point of the list is that nothing on it goes unchecked.
     let mut requirements = [const { None }; 16];
     let mut count = 0;
     let mut require = |name, start: VirtAddr, len| {
+        assert!(
+            count < requirements.len(),
+            "preflight has more requirements than room for them"
+        );
         requirements[count] = Some(Requirement {
             name,
             start,
@@ -791,6 +800,10 @@ fn preflight(new: &AddressSpace, live: &AddressSpace, boot_info: &BootInfo) -> b
     );
 
     // And one range that must *not* be mapped.
+    assert!(
+        count < requirements.len(),
+        "preflight has more requirements than room for them"
+    );
     requirements[count] = Some(Requirement {
         name: "stack guard",
         start: VirtAddr::new(stack_low - Page::SIZE),
