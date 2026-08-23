@@ -651,6 +651,30 @@ fn build_kernel(boot_info: &BootInfo, live: &AddressSpace) -> Result<AddressSpac
         virt += Page::SIZE;
     }
 
+    // 5. The image is still writable through its direct-map alias, because the
+    //    direct map is one flat writable range over all of RAM. W^X holds --
+    //    the direct map is NX and the image mapping is split by permission --
+    //    but a writable alias of the kernel's own text defeats every permission
+    //    the image mapping sets, so this closes it.
+    //
+    //    The whole image, not just text and rodata: nothing writes to kernel
+    //    frames through the direct map, since `.data` and `.bss` are reached
+    //    through the higher-half mapping, and the whole range is simpler and
+    //    strictly stronger than a boundary.
+    //
+    //    This is also the first thing that splits a 2 MiB page in anger. The
+    //    image is 4 KiB aligned and 92 KiB long, so both ends land inside a
+    //    2 MiB direct-map page and both of them have to come apart.
+    let image_phys = PhysAddr::new(boot_info.kernel_phys_base);
+    unsafe {
+        space.protect_range(
+            VirtAddr::from_phys(image_phys),
+            boot_info.kernel_size,
+            Flags::NONE,
+            Caching::WriteBack,
+        )?
+    };
+
     Ok(space)
 }
 

@@ -67,6 +67,12 @@ fn report_paging(boot_info: &BootInfo) {
     // the kernel's own physical base instead. Present here means the identity
     // map is still live.
     describe("identity", VirtAddr::new(boot_info.kernel_phys_base));
+    // The kernel's own text, seen through the direct map. Read-only, or the
+    // permissions on the mapping above it are decorative.
+    describe(
+        "image alias",
+        VirtAddr::new(boot_info.physical_memory_offset + boot_info.kernel_phys_base),
+    );
 
     report_round_trip();
 }
