@@ -1,0 +1,368 @@
+//! Page-table entries, and the four-level table they live in.
+//!
+//! The bootloader has its own copy of these constants in `boot/src/paging.rs`.
+//! That duplication is deliberate -- the two binaries do not link against each
+//! other, and the bootloader's copy dies the moment the kernel takes over -- but
+//! this version differs in one deliberate way: [`Flags`] is *positive*. There is
+//! an `EXECUTABLE` bit rather than a `NO_EXECUTE` one, so a forgotten flag gives
+//! a read-only, non-executable, supervisor page. Inheriting the hardware's
+//! polarity would mean a forgotten flag gives an executable one, and W^X is
+//! exactly the invariant that should not depend on remembering.
+//!
+//! Everything about the hardware encoding therefore stays inside [`Entry`].
+
+use core::cell::UnsafeCell;
+use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use super::addr::{Frame, PhysAddr};
+
+/// The two page sizes this kernel maps. 1 GiB pages exist; nothing here has a
+/// use for one, and pretending otherwise would be untested code.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PageSize {
+    Size4KiB,
+    Size2MiB,
+    /// Never built by this kernel or its bootloader. It exists so `translate`
+    /// can describe one honestly if firmware left one behind, rather than
+    /// reporting "not mapped" for an address that plainly is.
+    Size1GiB,
+}
+
+impl PageSize {
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::Size4KiB => 4096,
+            Self::Size2MiB => 2 * 1024 * 1024,
+            Self::Size1GiB => 1024 * 1024 * 1024,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Size4KiB => "4 KiB",
+            Self::Size2MiB => "2 MiB",
+            Self::Size1GiB => "1 GiB",
+        }
+    }
+}
+
+/// Which table an entry was read out of.
+///
+/// Carried around because bit 7 means two different things depending on it, and
+/// there is no way to tell from the entry alone. See [`Entry::is_huge`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Pml4,
+    Pdpt,
+    Pd,
+    Pt,
+}
+
+impl Level {
+    /// The next level down, or `None` at the bottom.
+    pub const fn below(self) -> Option<Self> {
+        match self {
+            Self::Pml4 => Some(Self::Pdpt),
+            Self::Pdpt => Some(Self::Pd),
+            Self::Pd => Some(Self::Pt),
+            Self::Pt => None,
+        }
+    }
+}
+
+/// The memory type a mapping asks the cache for.
+///
+/// Kept separate from [`Flags`] because it is not a bitfield: the three bits
+/// that encode it (`PWT`, `PCD`, `PAT`) form an index into the `IA32_PAT` MSR,
+/// and one of them moves depending on the page size.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Caching {
+    /// PAT slot 0. Normal RAM.
+    WriteBack,
+    /// PAT slot 1.
+    WriteThrough,
+    /// PAT slot 3. What MMIO gets when there is nothing better.
+    Uncached,
+    /// PAT slot 4, which `memory::paging` reprograms from write-back.
+    ///
+    /// The only PAT type that can override an MTRR `UC` region -- everything
+    /// else collapses back to `UC` there, which is why `PWT`/`PCD` alone cannot
+    /// make the framebuffer fast.
+    WriteCombining,
+}
+
+/// Whether this CPU implements NX and PAT.
+///
+/// Both default to *off* and are set once by `memory::paging::init`. Failing
+/// closed matters here: setting bit 63 with `EFER.NXE` clear does not make a
+/// page non-executable, it makes bit 63 a **reserved** bit, and then every
+/// access faults -- including the page-fault handler's own instruction fetch,
+/// which is a triple fault and no output at all. The bootloader enables `NXE`
+/// only when CPUID says NX exists, so the kernel re-derives both rather than
+/// inheriting a decision it cannot see.
+static NX_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static PAT_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// # Safety
+/// Call once, before any [`Entry`] is built, with values that came from CPUID
+/// and with `EFER.NXE` already set if `nx` is true.
+pub unsafe fn set_features(nx: bool, pat: bool) {
+    NX_AVAILABLE.store(nx, Ordering::Relaxed);
+    PAT_AVAILABLE.store(pat, Ordering::Relaxed);
+}
+
+pub fn nx_available() -> bool {
+    NX_AVAILABLE.load(Ordering::Relaxed)
+}
+
+pub fn pat_available() -> bool {
+    PAT_AVAILABLE.load(Ordering::Relaxed)
+}
+
+/// What a mapping is allowed to do. Positive polarity; see the module docs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Flags(u8);
+
+impl Flags {
+    /// Present, read-only, non-executable, supervisor. The safe default.
+    pub const NONE: Self = Self(0);
+    pub const WRITABLE: Self = Self(1 << 0);
+    pub const EXECUTABLE: Self = Self(1 << 1);
+    pub const USER: Self = Self(1 << 2);
+    /// Survives a `cr3` reload. Nothing sets this yet, and nothing should until
+    /// `CR4.PGE` is enabled -- see the note in `memory::paging`.
+    pub const GLOBAL: Self = Self(1 << 3);
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+impl core::ops::BitOr for Flags {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        self.union(other)
+    }
+}
+
+impl fmt::Debug for Flags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Fixed-width, so a column of these lines up: r/w, -/x, -/u, -/g.
+        f.write_str(if self.contains(Self::WRITABLE) {
+            "rw"
+        } else {
+            "r-"
+        })?;
+        f.write_str(if self.contains(Self::EXECUTABLE) {
+            "x"
+        } else {
+            "-"
+        })?;
+        f.write_str(if self.contains(Self::USER) { "u" } else { "-" })?;
+        f.write_str(if self.contains(Self::GLOBAL) { "g" } else { "-" })
+    }
+}
+
+/// The physical-address bits of an entry: 51:12.
+const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+
+const BIT_PRESENT: u64 = 1 << 0;
+const BIT_WRITABLE: u64 = 1 << 1;
+const BIT_USER: u64 = 1 << 2;
+const BIT_WRITE_THROUGH: u64 = 1 << 3;
+const BIT_NO_CACHE: u64 = 1 << 4;
+/// Bit 7. `PS` in a PDPTE or PDE, `PAT` in a PTE. That collision is the whole
+/// reason [`Entry::is_huge`] takes a [`Level`] and [`Entry::caching`] takes a
+/// [`PageSize`].
+const BIT_HUGE: u64 = 1 << 7;
+const BIT_GLOBAL: u64 = 1 << 8;
+const BIT_NO_EXECUTE: u64 = 1 << 63;
+
+/// Where the `PAT` bit sits for a given page size.
+const fn pat_bit(size: PageSize) -> u64 {
+    match size {
+        PageSize::Size4KiB => 1 << 7,
+        PageSize::Size2MiB | PageSize::Size1GiB => 1 << 12,
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Entry(u64);
+
+impl Entry {
+    pub const EMPTY: Self = Self(0);
+
+    pub const fn is_present(self) -> bool {
+        self.0 & BIT_PRESENT != 0
+    }
+
+    /// Is this entry a leaf rather than a pointer to the next table?
+    ///
+    /// Takes the level because bit 7 is `PS` in a page directory and `PAT` in a
+    /// page table. A write-combining 4 KiB page has bit 7 set, so a level-blind
+    /// version reports it as a 2 MiB page and every address derived from it is
+    /// garbage -- a bug that only appears once the framebuffer turns
+    /// write-combining, several commits after the walker looked finished.
+    pub const fn is_huge(self, level: Level) -> bool {
+        match level {
+            Level::Pdpt | Level::Pd => self.0 & BIT_HUGE != 0,
+            Level::Pml4 | Level::Pt => false,
+        }
+    }
+
+    pub const fn addr(self) -> PhysAddr {
+        PhysAddr::new(self.0 & ADDR_MASK)
+    }
+
+    /// The frame this entry points at. For a 2 MiB leaf, the first of the 512
+    /// it covers.
+    pub const fn frame(self) -> Frame {
+        Frame::containing(self.addr())
+    }
+
+    pub fn flags(self, size: PageSize) -> Flags {
+        let _ = size;
+        let mut flags = Flags::NONE;
+        if self.0 & BIT_WRITABLE != 0 {
+            flags = flags.union(Flags::WRITABLE);
+        }
+        // No NX bit set means executable -- which is also what a CPU without NX
+        // gives you, honestly reported rather than wished away.
+        if self.0 & BIT_NO_EXECUTE == 0 {
+            flags = flags.union(Flags::EXECUTABLE);
+        }
+        if self.0 & BIT_USER != 0 {
+            flags = flags.union(Flags::USER);
+        }
+        if self.0 & BIT_GLOBAL != 0 {
+            flags = flags.union(Flags::GLOBAL);
+        }
+        flags
+    }
+
+    /// The PAT index this entry selects, decoded against the slot assignment
+    /// `memory::paging::init` programs.
+    pub fn caching(self, size: PageSize) -> Caching {
+        let index = ((self.0 & pat_bit(size) != 0) as u8) << 2
+            | ((self.0 & BIT_NO_CACHE != 0) as u8) << 1
+            | (self.0 & BIT_WRITE_THROUGH != 0) as u8;
+        match index {
+            0 => Caching::WriteBack,
+            1 => Caching::WriteThrough,
+            4 => Caching::WriteCombining,
+            _ => Caching::Uncached,
+        }
+    }
+
+    /// Build a leaf entry.
+    ///
+    /// Degrades rather than faults on a CPU that lacks the feature: no NX means
+    /// the bit is dropped, no PAT means write-combining becomes uncached. Both
+    /// give a slower or more permissive mapping; setting the bit anyway gives a
+    /// reserved-bit fault on every access.
+    pub fn leaf(frame: Frame, flags: Flags, caching: Caching, size: PageSize) -> Self {
+        let mut bits = (frame.start().as_u64() & ADDR_MASK) | BIT_PRESENT;
+        if flags.contains(Flags::WRITABLE) {
+            bits |= BIT_WRITABLE;
+        }
+        if flags.contains(Flags::USER) {
+            bits |= BIT_USER;
+        }
+        if flags.contains(Flags::GLOBAL) {
+            bits |= BIT_GLOBAL;
+        }
+        if !flags.contains(Flags::EXECUTABLE) && nx_available() {
+            bits |= BIT_NO_EXECUTE;
+        }
+        if !matches!(size, PageSize::Size4KiB) {
+            bits |= BIT_HUGE;
+        }
+        bits |= match caching {
+            Caching::WriteBack => 0,
+            Caching::WriteThrough => BIT_WRITE_THROUGH,
+            Caching::Uncached => BIT_NO_CACHE,
+            Caching::WriteCombining if pat_available() => pat_bit(size),
+            Caching::WriteCombining => BIT_NO_CACHE,
+        };
+        Self(bits)
+    }
+
+    /// Build a pointer to the next table down.
+    ///
+    /// Always `PRESENT | WRITABLE`, never NX and never `USER`. The CPU takes the
+    /// most restrictive write bit and the *union* of NX across the whole walk,
+    /// so a restrictive intermediate would clamp every leaf beneath it.
+    /// Permissions belong on the leaf. Phase 7 adds `USER` here, because that
+    /// one is an AND rather than an OR.
+    pub fn table(frame: Frame) -> Self {
+        Self((frame.start().as_u64() & ADDR_MASK) | BIT_PRESENT | BIT_WRITABLE)
+    }
+}
+
+impl fmt::Debug for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#018x} raw {:#x}", self.addr().as_u64(), self.0)
+    }
+}
+
+pub const ENTRIES: usize = 512;
+
+/// One 4 KiB table, at any of the four levels.
+///
+/// The entries sit behind an `UnsafeCell` and every access is volatile, for the
+/// same reason `sync::Global` exists: this is memory the *hardware* reads on
+/// every walk, concurrently and without asking. Handing out `&mut` to it would
+/// be claiming an exclusivity that does not exist -- the page walker is another
+/// writer, for the accessed and dirty bits alone. So [`at`](Self::at) yields a
+/// shared reference and mutation goes through it.
+#[repr(C, align(4096))]
+pub struct PageTable {
+    entries: UnsafeCell<[Entry; ENTRIES]>,
+}
+
+const _: () = assert!(size_of::<PageTable>() == 4096);
+const _: () = assert!(align_of::<PageTable>() == 4096);
+
+impl PageTable {
+    /// Reach a table through the direct map.
+    ///
+    /// This is the trick that makes a mapper possible without a recursive
+    /// mapping or a temporary window: every physical frame is already visible at
+    /// a fixed offset, so a page table is a pointer cast away. It is also why
+    /// phase 2's direct map had to exist before any of this could.
+    ///
+    /// # Safety
+    /// `frame` must hold a page table and the direct map must cover it. Both
+    /// hold for anything reached by walking down from `cr3`.
+    pub unsafe fn at<'a>(frame: Frame) -> &'a Self {
+        unsafe { &*frame.start().as_mut_ptr::<Self>() }
+    }
+
+    pub fn get(&self, index: usize) -> Entry {
+        unsafe { core::ptr::read_volatile(self.entries.get().cast::<Entry>().add(index)) }
+    }
+
+    /// Install an entry.
+    ///
+    /// A page-table entry is eight naturally-aligned bytes, so this is a single
+    /// store and the CPU never sees a half-written one. That is what makes
+    /// swapping a 2 MiB leaf for a table pointer safe to do to the live address
+    /// space -- there is no instant at which the range is unmapped.
+    pub fn set(&self, index: usize, entry: Entry) {
+        unsafe { core::ptr::write_volatile(self.entries.get().cast::<Entry>().add(index), entry) };
+    }
+
+    pub fn is_empty(&self) -> bool {
+        (0..ENTRIES).all(|index| !self.get(index).is_present())
+    }
+}

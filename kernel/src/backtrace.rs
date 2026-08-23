@@ -9,14 +9,9 @@
 //! wrong, quite possibly a smashed stack, and a backtrace that faults while
 //! reporting a fault produces a double fault and no output at all.
 
+use crate::layout;
 use crate::println;
 use crate::sync::Global;
-
-// Emitted by `kernel/linker.ld` around the loaded image.
-unsafe extern "C" {
-    static __kernel_start: u8;
-    static __kernel_end: u8;
-}
 
 /// Deep enough to see how a fault was reached, shallow enough to stay readable
 /// on a serial console.
@@ -61,9 +56,8 @@ fn in_a_stack(address: u64) -> bool {
 
 /// Is this plausibly a return address into the kernel image?
 fn in_kernel_text(address: u64) -> bool {
-    let start = &raw const __kernel_start as u64;
-    let end = &raw const __kernel_end as u64;
-    (start..end).contains(&address)
+    let (start, end) = layout::kernel();
+    (start.as_u64()..end.as_u64()).contains(&address)
 }
 
 /// Print a backtrace starting at a known instruction pointer and frame pointer.

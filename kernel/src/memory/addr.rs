@@ -86,3 +86,102 @@ impl fmt::Debug for Frame {
         write!(f, "Frame({:#018x})", self.0.as_u64())
     }
 }
+
+/// A virtual address.
+///
+/// The counterpart to [`PhysAddr`], and the reason both exist: the two are the
+/// same `u64` to the hardware, and every mapping bug starts with one being used
+/// where the other was meant.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VirtAddr(u64);
+
+impl VirtAddr {
+    pub const fn new(address: u64) -> Self {
+        Self(address)
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    pub const fn align_down(self, align: u64) -> Self {
+        Self(self.0 & !(align - 1))
+    }
+
+    pub const fn align_up(self, align: u64) -> Self {
+        Self((self.0 + align - 1) & !(align - 1))
+    }
+
+    /// Where `phys` appears in the direct map.
+    pub const fn from_phys(phys: PhysAddr) -> Self {
+        Self(phys.as_u64() + PHYSICAL_MEMORY_OFFSET)
+    }
+
+    /// Bits 63:48 must all equal bit 47. The CPU rejects anything else before it
+    /// reaches the page tables, and it is a `#GP` rather than a `#PF` -- which
+    /// is why a mapper has to check for it rather than letting the walk fail.
+    pub const fn is_canonical(self) -> bool {
+        let sign_extended = ((self.0 as i64) << 16) >> 16;
+        sign_extended as u64 == self.0
+    }
+
+    pub const fn pml4_index(self) -> usize {
+        ((self.0 >> 39) & 0x1ff) as usize
+    }
+
+    pub const fn pdpt_index(self) -> usize {
+        ((self.0 >> 30) & 0x1ff) as usize
+    }
+
+    pub const fn pd_index(self) -> usize {
+        ((self.0 >> 21) & 0x1ff) as usize
+    }
+
+    pub const fn pt_index(self) -> usize {
+        ((self.0 >> 12) & 0x1ff) as usize
+    }
+}
+
+impl fmt::Debug for VirtAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VirtAddr({:#018x})", self.0)
+    }
+}
+
+/// A 4 KiB virtual page, identified by its start address.
+///
+/// Same discipline as [`Frame`]: the alignment invariant lives in the
+/// constructors, so a `Page` that exists is a `Page` that is aligned.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Page(VirtAddr);
+
+impl Page {
+    pub const SIZE: u64 = 4096;
+    /// A 2 MiB page: 512 of the above, and one page-directory entry.
+    pub const LARGE_SIZE: u64 = 512 * Self::SIZE;
+
+    pub const fn containing(address: VirtAddr) -> Self {
+        Self(address.align_down(Self::SIZE))
+    }
+
+    /// The 2 MiB page `address` falls inside.
+    pub const fn containing_large(address: VirtAddr) -> Self {
+        Self(address.align_down(Self::LARGE_SIZE))
+    }
+
+    pub const fn start(self) -> VirtAddr {
+        self.0
+    }
+
+    /// The page `count` pages further up.
+    pub const fn offset(self, count: u64) -> Self {
+        Self(VirtAddr::new(self.0.as_u64() + count * Self::SIZE))
+    }
+}
+
+impl fmt::Debug for Page {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Page({:#018x})", self.0.as_u64())
+    }
+}

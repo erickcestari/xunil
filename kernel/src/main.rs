@@ -13,6 +13,7 @@ mod arch;
 mod backtrace;
 mod console;
 mod drivers;
+mod layout;
 mod memory;
 mod report;
 #[cfg(feature = "selftest")]

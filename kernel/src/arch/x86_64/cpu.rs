@@ -35,6 +35,83 @@ read_control_register!(read_cr0, "cr0");
 read_control_register!(read_cr3, "cr3");
 read_control_register!(read_cr4, "cr4");
 
+/// Switch address spaces.
+///
+/// # Safety
+/// `value` must be a well-formed PML4 physical address whose tree maps the
+/// instruction after this one, the current stack, and everything the fault path
+/// touches. There is no recovering from getting this wrong: the CPU triple
+/// faults on the next instruction fetch and the machine resets with no output.
+///
+/// Note the missing `nomem`, unlike the reads above. Loading `cr3` changes what
+/// every subsequent memory access means, so the compiler must not be told this
+/// touches no memory -- it would happily hoist a load across the switch.
+pub unsafe fn write_cr3(value: u64) {
+    unsafe {
+        core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
+    }
+}
+
+/// Drop one page's translation from the TLB.
+///
+/// Also without `nomem`, and for a sharper reason: this has to stay ordered
+/// after the store to the page-table entry it invalidates.
+pub unsafe fn invlpg(address: u64) {
+    unsafe {
+        core::arch::asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
+    }
+}
+
+pub const IA32_EFER: u32 = 0xc000_0080;
+pub const IA32_PAT: u32 = 0x0000_0277;
+/// `EFER.NXE`. Bit 63 of a page-table entry is a *reserved* bit until this is
+/// set, not a no-execute bit.
+pub const EFER_NXE: u64 = 1 << 11;
+
+/// # Safety
+/// `msr` must be one the CPU implements; reading a missing MSR is a `#GP`.
+pub unsafe fn rdmsr(msr: u32) -> u64 {
+    let (low, high): (u32, u32);
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ((high as u64) << 32) | (low as u64)
+}
+
+/// # Safety
+/// `msr` must exist and `value` must be legal for it. A reserved bit is a `#GP`,
+/// and several of these MSRs change how every memory access behaves.
+pub unsafe fn wrmsr(msr: u32, value: u64) {
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Does this CPU implement the NX bit? CPUID leaf `0x8000_0001`, EDX bit 20.
+pub fn has_nx() -> bool {
+    if unsafe { cpuid(0x8000_0000) }.0 < 0x8000_0001 {
+        return false;
+    }
+    unsafe { cpuid(0x8000_0001) }.3 & (1 << 20) != 0
+}
+
+/// Does this CPU implement the page attribute table? CPUID leaf 1, EDX bit 16.
+pub fn has_pat() -> bool {
+    unsafe { cpuid(1) }.3 & (1 << 16) != 0
+}
+
 /// CPU brand string from CPUID leaves `0x8000_0002..=0x8000_0004`, or `None`
 /// when the CPU does not implement them.
 ///

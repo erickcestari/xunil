@@ -9,10 +9,12 @@
 
 pub mod addr;
 pub mod frame;
+pub mod paging;
+pub mod table;
 
 use xnuil_boot_info::BootInfo;
 
-pub use addr::Frame;
+pub use addr::{Frame, Page, PhysAddr, VirtAddr};
 pub use frame::Stats;
 
 use crate::sync::SpinLock;
@@ -27,6 +29,10 @@ static ALLOCATOR: SpinLock<Option<BitmapAllocator>> = SpinLock::new(None);
 /// The ordering is deliberate: an allocator bug before there is an IDT is a
 /// triple fault and a silent reboot, and after it is a register dump.
 pub unsafe fn init(boot_info: &BootInfo) {
+    // Before anything can describe a page, work out what this CPU can say about
+    // one. See `paging::init_features` for why this is not inherited.
+    unsafe { paging::init_features() };
+
     let regions = unsafe { boot_info.regions() };
     let allocator =
         unsafe { BitmapAllocator::new(regions) }.expect("no usable memory to allocate from");

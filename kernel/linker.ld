@@ -5,7 +5,14 @@
  * page-table permissions, so text stays read-only and executable while
  * everything else is mapped NX. Merging them would silently give up W^X.
  *
- * The base must match KERNEL_VIRTUAL_BASE in the boot_info crate. */
+ * The base must match KERNEL_VIRTUAL_BASE in the boot_info crate.
+ *
+ * The __x_start/__x_end pairs are what kernel/src/layout.rs reads back: phase 3
+ * rebuilds these mappings from the kernel itself rather than from the ELF
+ * program headers, which only the bootloader ever sees. Every one of them is
+ * 4 KiB aligned, because a page is the unit permissions come in -- a section
+ * that shared a page with the next one would have to take the union of both
+ * permission sets, and W^X would quietly stop holding. */
 
 OUTPUT_FORMAT(elf64-x86-64)
 ENTRY(kmain)
@@ -22,18 +29,23 @@ SECTIONS
     . = 0xffffffff80000000;
     __kernel_start = .;
 
+    __text_start = .;
     .text : {
         *(.text .text.*)
     } :text
 
     . = ALIGN(4K);
+    __text_end = .;
 
+    __rodata_start = .;
     .rodata : {
         *(.rodata .rodata.*)
     } :rodata
 
     . = ALIGN(4K);
+    __rodata_end = .;
 
+    __data_start = .;
     .data : {
         *(.data .data.*)
         *(.got .got.plt)
@@ -48,6 +60,7 @@ SECTIONS
 
     . = ALIGN(4K);
     __kernel_end = .;
+    __data_end = .;
 
     /DISCARD/ : {
         *(.eh_frame*)

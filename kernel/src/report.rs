@@ -10,7 +10,9 @@ use xnuil_boot_info::{BootInfo, MemoryKind, MemoryRegion};
 
 use crate::arch::x86_64::{cpu, trap};
 use crate::console::{self, framebuffer::Color};
-use crate::memory::{self, Frame};
+use crate::layout;
+use crate::memory::paging::AddressSpace;
+use crate::memory::{self, Frame, VirtAddr};
 use crate::println;
 
 /// Print everything known about the machine and the handoff.
@@ -23,7 +25,82 @@ pub fn boot(boot_info: &BootInfo, serial_present: bool, verbose: bool) {
     report_handoff(boot_info);
     report_memory(boot_info, verbose);
     report_frames();
+    report_paging(boot_info);
     report_tables();
+}
+
+/// What the address space actually looks like, read back out of the page tables
+/// rather than assumed.
+///
+/// Reporting the mapping by walking it is the point: the numbers above come
+/// from the handoff, and these come from `cr3`. When they disagree, one of them
+/// is a bug, and until this existed there was no way to see which.
+fn report_paging(boot_info: &BootInfo) {
+    let space = unsafe { AddressSpace::active() };
+
+    println!();
+    println!("address space");
+    println!(
+        "  pml4          {:#018x}  nx {}  pat {}",
+        space.root().start().as_u64(),
+        yes_no(memory::table::nx_available()),
+        yes_no(memory::table::pat_available()),
+    );
+
+    for section in layout::sections() {
+        match space.translate(section.start) {
+            Some(t) => println!(
+                "  {:<13} {:#018x} -> {:?}",
+                section.name,
+                section.start.as_u64(),
+                t,
+            ),
+            None => println!(
+                "  {:<13} {:#018x} NOT MAPPED",
+                section.name,
+                section.start.as_u64()
+            ),
+        }
+    }
+
+    let (stack_low, _) = boot_info.kernel_stack_range();
+    describe(&space, "stack", VirtAddr::new(stack_low));
+    describe(
+        &space,
+        "guard",
+        VirtAddr::new(stack_low - crate::memory::Page::SIZE),
+    );
+    describe(
+        &space,
+        "direct map",
+        VirtAddr::new(boot_info.physical_memory_offset),
+    );
+    if boot_info.framebuffer.is_present() {
+        describe(
+            &space,
+            "framebuffer",
+            VirtAddr::new(boot_info.framebuffer.address),
+        );
+    }
+    // Zero is never mapped -- the frame allocator reserves it -- so ask about
+    // the kernel's own physical base instead. Present here means the identity
+    // map is still live.
+    describe(
+        &space,
+        "identity",
+        VirtAddr::new(boot_info.kernel_phys_base),
+    );
+}
+
+fn describe(space: &AddressSpace, name: &str, addr: VirtAddr) {
+    match space.translate(addr) {
+        Some(t) => println!("  {:<13} {:#018x} -> {:?}", name, addr.as_u64(), t),
+        None => println!("  {:<13} {:#018x} unmapped", name, addr.as_u64()),
+    }
+}
+
+const fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
 }
 
 /// Show that the descriptor tables are ours now, and prove the IDT works by
