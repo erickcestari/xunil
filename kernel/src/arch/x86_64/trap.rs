@@ -278,6 +278,11 @@ pub fn name(vector: u64) -> &'static str {
 /// Neither mattered before this phase. The framebuffer is a mapping like any
 /// other now, and a mapping is a thing that can go missing.
 pub fn report(frame: &TrapFrame) {
+    // A no-op when this was reached through an interrupt gate, which cleared
+    // `IF` already -- and not one when it was reached from `panic`. Either way
+    // every caller is on its way to `halt`, so there is nothing that wants
+    // interrupts back.
+    cpu::disable_interrupts();
     crate::console::seize();
     if REPORTING.swap(true, Ordering::Relaxed) {
         crate::console::disable_framebuffer();

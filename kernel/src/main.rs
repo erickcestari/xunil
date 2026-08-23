@@ -135,6 +135,13 @@ fn run(machine: Machine) -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    // Nothing after a panic returns, so there is nothing to restore and no
+    // reason to let anything else run. This also stops `seize` from putting
+    // `IF` back: it goes through the console's interrupt-safe lock, which saves
+    // the flag and restores it, and a timer tick interleaved into a panic
+    // message is a mess for no benefit.
+    cpu::disable_interrupts();
+
     // Never take the console lock the normal way here: the panic may well have
     // happened while it was held, and hanging on it would lose the message.
     console::_print_panic(format_args!("\nxnuil PANIC: {info}\n"));
