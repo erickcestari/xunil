@@ -1,0 +1,299 @@
+//! Reading the tables the firmware left in memory.
+//!
+//! The bootloader found the RSDP through a UEFI configuration table and handed
+//! over its *physical* address -- the one field of the handoff that is not a
+//! direct-map pointer, and the one `machine.rs` has been carrying since phase 4
+//! for this. Everything below it is reached the same way: physical addresses in
+//! the tables, read through the direct map.
+//!
+//! # Everything here is parsed out of bytes
+//!
+//! Not by casting to `#[repr(C)]` structs, which is the obvious approach and is
+//! unsound here. An XSDT's entries start 36 bytes into the table and are eight
+//! bytes each, so every one of them is 4-byte aligned and half are not 8-byte
+//! aligned; reading one as a `u64` through a pointer is undefined, and with
+//! `lto = true` it is the kind of undefined that turns into a widened move that
+//! faults. MADT entries are worse: packed back to back with no padding at all.
+//!
+//! So the tables are `&[u8]` and every field goes through `from_le_bytes`. ACPI
+//! is little-endian by definition, so that is also the correct thing rather
+//! than merely the safe one.
+//!
+//! # Nothing here programs anything
+//!
+//! This module answers questions. `arch::x86_64::apic` acts on the answers.
+
+use alloc::vec::Vec;
+
+use crate::machine::Machine;
+use crate::memory::VirtAddr;
+use crate::memory::addr::PhysAddr;
+use crate::sync::SpinLock;
+
+/// A table's four-character signature, kept as bytes so it can be compared and
+/// printed without pretending it is UTF-8.
+pub type Signature = [u8; 4];
+
+pub const MADT: Signature = *b"APIC";
+
+/// The header every table past the RSDP begins with.
+const HEADER_LEN: usize = 36;
+
+/// A local APIC, one per CPU the firmware describes.
+#[derive(Clone, Copy, Debug)]
+pub struct Cpu {
+    pub acpi_id: u32,
+    pub apic_id: u32,
+    /// Whether the firmware says this processor can be started at all.
+    pub enabled: bool,
+    /// From a type 9 entry rather than a type 0. A machine with more than 255
+    /// CPUs can only describe them this way, and a parser that ignores type 9
+    /// concludes such a machine has no processors.
+    pub x2apic: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IoApic {
+    pub id: u8,
+    pub address: u32,
+    /// The first global system interrupt this controller is responsible for.
+    pub gsi_base: u32,
+}
+
+/// An IRQ that is not wired where you would assume.
+///
+/// IRQ0 is commonly remapped to GSI 2, which is the single most important
+/// reason to read these rather than assume identity.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceOverride {
+    pub irq: u8,
+    pub gsi: u32,
+    pub flags: u16,
+}
+
+pub struct Madt {
+    /// The 32-bit address from the header, or the 64-bit one from a type 5
+    /// entry if the firmware supplied one. That override supersedes the header
+    /// field, and QEMU never emits it -- so a parser that ignores it is right
+    /// on every machine anyone tests on and wrong on the one that matters.
+    pub local_apic: u64,
+    /// Bit 0 of the MADT flags: the machine has the two 8259s wired up.
+    pub pcat_compat: bool,
+    pub cpus: Vec<Cpu>,
+    pub io_apics: Vec<IoApic>,
+    pub overrides: Vec<SourceOverride>,
+}
+
+pub struct Tables {
+    /// Every table signature reachable from the root, for the boot report.
+    pub signatures: Vec<Signature>,
+    /// ACPI revision from the RSDP: 0 means the 32-bit RSDT, 2+ the XSDT.
+    pub revision: u8,
+    pub madt: Option<Madt>,
+}
+
+// Variants carry context that is read through `Debug` on the failure path, the
+// same shape `MapError` and the bootloader's `PagingError` already use.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub enum Error {
+    /// The firmware exposed no RSDP at all. The bootloader writes 0 for this.
+    NoRsdp,
+    BadSignature,
+    BadChecksum(&'static str),
+    /// A table claimed a length that cannot be right.
+    BadLength(u32),
+}
+
+/// Read `len` bytes of physical memory through the direct map.
+///
+/// # Safety
+/// `phys .. phys + len` must be inside the direct map, which covers everything
+/// below `max_phys` -- floored at 4 GiB, so every table any firmware puts in
+/// low memory qualifies.
+unsafe fn bytes<'a>(phys: u64, len: usize) -> &'a [u8] {
+    let virt = VirtAddr::from_phys(PhysAddr::new(phys));
+    unsafe { core::slice::from_raw_parts(virt.as_u64() as *const u8, len) }
+}
+
+/// Do these bytes sum to zero, modulo 256?
+///
+/// Every ACPI table carries a byte chosen to make this true. It is weak
+/// evidence of anything -- one byte of checksum over kilobytes of table -- but
+/// it is strong evidence of the failure that actually happens, which is a
+/// pointer that led somewhere that was never a table at all.
+fn checksums(bytes: &[u8]) -> bool {
+    bytes.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)) == 0
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+/// What `init` found, for everything downstream. Read many times, written once,
+/// and never from an interrupt handler -- the tick needs the APIC's address,
+/// not this.
+static TABLES: SpinLock<Option<Tables>> = SpinLock::new(None);
+
+/// Parse the tables and keep them.
+///
+/// # Safety
+/// As [`parse`]. Call once, after the heap exists.
+pub unsafe fn init(machine: &Machine) -> Result<(), Error> {
+    let tables = unsafe { parse(machine) }?;
+    *TABLES.lock() = Some(tables);
+    Ok(())
+}
+
+/// Run `f` over the parsed tables, or `None` if there were none.
+pub fn with<R>(f: impl FnOnce(&Tables) -> R) -> Option<R> {
+    TABLES.lock().as_ref().map(f)
+}
+
+/// Walk the tables and copy out what the kernel cares about.
+///
+/// # Safety
+/// `machine.rsdp_addr` must be what the firmware reported, and the direct map
+/// must be live.
+pub unsafe fn parse(machine: &Machine) -> Result<Tables, Error> {
+    if machine.rsdp_addr == 0 {
+        return Err(Error::NoRsdp);
+    }
+
+    // The RSDP is 20 bytes at revision 0 and 36 at revision 2, with a second
+    // checksum covering the longer form. Read the short one first: its length
+    // field is inside the part the first checksum covers.
+    let short = unsafe { bytes(machine.rsdp_addr, 20) };
+    if &short[..8] != b"RSD PTR " {
+        return Err(Error::BadSignature);
+    }
+    if !checksums(short) {
+        return Err(Error::BadChecksum("rsdp"));
+    }
+
+    let revision = short[15];
+    let (root_phys, entry_width) = if revision >= 2 {
+        let long = unsafe { bytes(machine.rsdp_addr, 36) };
+        if !checksums(long) {
+            return Err(Error::BadChecksum("rsdp 2.0"));
+        }
+        (u64_at(long, 24), 8)
+    } else {
+        (u32_at(short, 16) as u64, 4)
+    };
+
+    let root = unsafe { table(root_phys) }?;
+    let entries = (root.len() - HEADER_LEN) / entry_width;
+
+    let mut signatures = Vec::new();
+    let mut madt = None;
+    for index in 0..entries {
+        let offset = HEADER_LEN + index * entry_width;
+        let phys = if entry_width == 8 {
+            u64_at(root, offset)
+        } else {
+            u32_at(root, offset) as u64
+        };
+
+        // One bad pointer should cost one table, not the whole walk.
+        let Ok(sdt) = (unsafe { table(phys) }) else {
+            continue;
+        };
+        let signature: Signature = sdt[..4].try_into().unwrap();
+        signatures.push(signature);
+        if signature == MADT {
+            madt = Some(parse_madt(sdt));
+        }
+    }
+
+    Ok(Tables {
+        signatures,
+        revision,
+        madt,
+    })
+}
+
+/// Read one table: its header first, for the length, then the whole thing.
+///
+/// # Safety
+/// As [`bytes`].
+unsafe fn table<'a>(phys: u64) -> Result<&'a [u8], Error> {
+    let header = unsafe { bytes(phys, HEADER_LEN) };
+    let length = u32_at(header, 4);
+    // A table shorter than its own header is not a table, and one claiming
+    // sixteen megabytes is a pointer that landed in something else.
+    if (length as usize) < HEADER_LEN || length > 16 * 1024 * 1024 {
+        return Err(Error::BadLength(length));
+    }
+
+    let full = unsafe { bytes(phys, length as usize) };
+    if !checksums(full) {
+        return Err(Error::BadChecksum("sdt"));
+    }
+    Ok(full)
+}
+
+fn parse_madt(sdt: &[u8]) -> Madt {
+    let mut madt = Madt {
+        local_apic: u32_at(sdt, 36) as u64,
+        pcat_compat: u32_at(sdt, 40) & 1 != 0,
+        cpus: Vec::new(),
+        io_apics: Vec::new(),
+        overrides: Vec::new(),
+    };
+
+    let mut offset = 44;
+    while offset + 2 <= sdt.len() {
+        let kind = sdt[offset];
+        let length = sdt[offset + 1] as usize;
+        // A zero length would never advance. Firmware that emits one has
+        // already lost, but an infinite loop here is a hang with no output
+        // rather than a table that stops early.
+        if length < 2 || offset + length > sdt.len() {
+            break;
+        }
+        let entry = &sdt[offset..offset + length];
+
+        match kind {
+            0 if length >= 8 => madt.cpus.push(Cpu {
+                acpi_id: entry[2] as u32,
+                apic_id: entry[3] as u32,
+                enabled: u32_at(entry, 4) & 1 != 0,
+                x2apic: false,
+            }),
+            1 if length >= 12 => madt.io_apics.push(IoApic {
+                id: entry[2],
+                address: u32_at(entry, 4),
+                gsi_base: u32_at(entry, 8),
+            }),
+            2 if length >= 10 => madt.overrides.push(SourceOverride {
+                irq: entry[3],
+                gsi: u32_at(entry, 4),
+                flags: u16_at(entry, 8),
+            }),
+            // Local APIC address override. Supersedes the header field.
+            5 if length >= 12 => madt.local_apic = u64_at(entry, 4),
+            // Processor local x2APIC: how a machine with more than 255 CPUs
+            // describes them.
+            9 if length >= 16 => madt.cpus.push(Cpu {
+                acpi_id: u32_at(entry, 12),
+                apic_id: u32_at(entry, 4),
+                enabled: u32_at(entry, 8) & 1 != 0,
+                x2apic: true,
+            }),
+            _ => {}
+        }
+
+        offset += length;
+    }
+
+    madt
+}

@@ -16,6 +16,7 @@
 // in `kmain` may use it.
 extern crate alloc;
 
+mod acpi;
 mod arch;
 mod backtrace;
 mod console;
@@ -112,6 +113,13 @@ fn run(machine: Machine) -> ! {
     // at the legacy vectors, where the master's lines sit on top of the
     // exception range -- see the module docs.
     unsafe { arch::x86_64::pic::remap_and_mask() };
+
+    // Wants the heap: the tables are copied into `Vec`s rather than left as
+    // pointers into firmware memory. Programs nothing -- it only answers
+    // questions the next steps ask.
+    if let Err(error) = unsafe { acpi::init(&machine) } {
+        println!("  acpi: unreadable ({error:?}); the pit fallback will be used");
+    }
 
     // The test build wants this context too -- a failing fault test is much
     // easier to read next to cr3 and the memory totals -- just without the

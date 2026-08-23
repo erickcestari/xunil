@@ -13,12 +13,13 @@ use crate::console::{self, framebuffer::Color};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use crate::acpi;
 use crate::heap;
 use crate::layout;
 use crate::machine::Machine;
 use crate::memory::table::{Caching, Flags};
 use crate::memory::{self, Frame, Page, VirtAddr};
-use crate::println;
+use crate::{print, println};
 
 /// Print everything known about the machine and the handoff.
 ///
@@ -40,6 +41,7 @@ pub fn boot(
     report_frames(reclaimed, handoff);
     report_paging(machine);
     report_heap();
+    report_acpi();
     report_tables();
 }
 
@@ -155,6 +157,65 @@ const fn yes_no(value: bool) -> &'static str {
 /// Show that the descriptor tables are ours now, and prove the IDT works by
 /// taking an exception on purpose: `int3` is the one exception that returns to
 /// the instruction after itself with no recovery needed.
+/// What the firmware said about this machine's interrupt topology.
+///
+/// Printed in full even though this phase programs only the local APIC. The
+/// I/O APICs and the source overrides are what phase 8 needs to route a
+/// keyboard, and having them on screen from the phase that first read them
+/// beats discovering three phases later that the parser never handled a case.
+fn report_acpi() {
+    println!();
+    println!("acpi");
+    let found = acpi::with(|tables| {
+        println!("  revision      {}", tables.revision);
+        print!("  tables        ");
+        for signature in &tables.signatures {
+            print!("{} ", core::str::from_utf8(signature).unwrap_or("????"));
+        }
+        println!();
+
+        match &tables.madt {
+            Some(madt) => {
+                println!(
+                    "  local apic    {:#010x}   8259s present: {}",
+                    madt.local_apic, madt.pcat_compat,
+                );
+                println!(
+                    "  cpus          {} ({} enabled)",
+                    madt.cpus.len(),
+                    madt.cpus.iter().filter(|cpu| cpu.enabled).count(),
+                );
+                for cpu in &madt.cpus {
+                    println!(
+                        "    acpi id {}   apic id {}{}{}",
+                        cpu.acpi_id,
+                        cpu.apic_id,
+                        if cpu.enabled { "" } else { "   disabled" },
+                        if cpu.x2apic { "   x2apic" } else { "" },
+                    );
+                }
+                for io_apic in &madt.io_apics {
+                    println!(
+                        "  io apic {}     {:#010x} covering gsi {}..",
+                        io_apic.id, io_apic.address, io_apic.gsi_base,
+                    );
+                }
+                for over in &madt.overrides {
+                    println!(
+                        "  override      irq {} -> gsi {} flags {:#06x}",
+                        over.irq, over.gsi, over.flags,
+                    );
+                }
+            }
+            None => println!("  madt          absent"),
+        }
+    });
+
+    if found.is_none() {
+        println!("  none readable");
+    }
+}
+
 fn report_tables() {
     println!();
     println!("descriptor tables");
