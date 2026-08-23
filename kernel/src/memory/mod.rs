@@ -140,7 +140,8 @@ pub fn kernel_root() -> Frame {
     with_space(|space| space.root())
 }
 
-/// Frames the kernel spent on its own page tables.
+/// Page tables the kernel currently holds. Falls as well as rises: an unmap
+/// that empties a table hands it back.
 pub fn table_frames() -> usize {
     with_space(|space| space.tables())
 }

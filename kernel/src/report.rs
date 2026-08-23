@@ -123,7 +123,11 @@ fn report_round_trip() {
     let protected = unsafe { memory::protect(page, Flags::NONE, Caching::WriteBack) }.is_ok()
         && matches!(memory::translate(page.start()), Some(t) if !t.flags.contains(Flags::WRITABLE));
 
+    // The scratch slot is empty apart from this one page, so unmapping it
+    // should hand back the three tables that were built to reach it.
+    let tables_before = memory::table_frames();
     let returned = unsafe { memory::unmap(page) };
+    let tables_after = memory::table_frames();
 
     println!(
         "  round trip    {:#018x} -> {:?} wrote={} protected={} unmapped={}",
@@ -132,6 +136,10 @@ fn report_round_trip() {
         read_back == PATTERN,
         protected,
         matches!(returned, Ok(back) if back == frame),
+    );
+    println!(
+        "  tables        {tables_before} -> {tables_after} across the unmap, {} freed",
+        tables_before - tables_after,
     );
     memory::free(frame);
 }

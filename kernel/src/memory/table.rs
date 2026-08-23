@@ -344,6 +344,17 @@ impl PageTable {
         unsafe { core::ptr::read_volatile(self.entries.get().cast::<Entry>().add(index)) }
     }
 
+    /// Does this table have no present entries left?
+    ///
+    /// Scanned rather than counted. A use count per table would be O(1) here
+    /// and would also be one more invariant to keep true across every path that
+    /// touches an entry -- and a use count that drifts low is a page table
+    /// freed while something still points at it. Unmapping is rare enough that
+    /// 512 reads cost nothing worth having.
+    pub fn is_empty(&self) -> bool {
+        (0..ENTRIES).all(|index| !self.get(index).is_present())
+    }
+
     /// Install an entry.
     ///
     /// A page-table entry is eight naturally-aligned bytes, so this is a single

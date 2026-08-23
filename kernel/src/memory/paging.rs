@@ -128,8 +128,9 @@ impl fmt::Debug for Translation {
 /// what makes that comparison mean anything.
 pub struct AddressSpace {
     root: Frame,
-    /// Frames spent on tables, for the boot report. Only counts what this
-    /// instance allocated, so an adopted space reports zero.
+    /// Tables this instance currently holds, for the boot report. Only counts
+    /// what it allocated itself, so an adopted space reports zero -- and rises
+    /// and falls as things are mapped and unmapped.
     tables: usize,
 }
 
@@ -158,7 +159,7 @@ impl AddressSpace {
         self.root
     }
 
-    /// Frames this instance spent on page tables.
+    /// Page tables this instance currently holds.
     pub const fn tables(&self) -> usize {
         self.tables
     }
@@ -349,9 +350,9 @@ impl AddressSpace {
     /// different decisions, and the guard page below the kernel stack is an
     /// unmap whose frame was never ours.
     ///
-    /// Intermediate tables are deliberately *not* freed when they empty out.
-    /// Doing that needs a per-table use count, and there is nothing yet that
-    /// unmaps enough to care. Phase 4 revisits it.
+    /// Intermediate tables *are* freed when they empty out, up to but never
+    /// including the PML4. See the comment on the ordering below: which
+    /// happens when is the part that matters.
     ///
     /// # Safety
     /// As [`map`](Self::map).
@@ -363,7 +364,8 @@ impl AddressSpace {
         if !entry.is_present() {
             return Err(MapError::NotMapped(page));
         }
-        let entry = table(entry.frame()).get(addr.pdpt_index());
+        let pdpt = entry.frame();
+        let entry = table(pdpt).get(addr.pdpt_index());
         if !entry.is_present() {
             return Err(MapError::NotMapped(page));
         }
@@ -381,14 +383,67 @@ impl AddressSpace {
             return Err(MapError::LargePage(page));
         }
 
-        let pt = table(entry.frame());
+        let pt = entry.frame();
         let index = addr.pt_index();
-        let leaf = pt.get(index);
+        let leaf = table(pt).get(index);
         if !leaf.is_present() {
             return Err(MapError::NotMapped(page));
         }
-        pt.set(index, Entry::EMPTY);
+        table(pt).set(index, Entry::EMPTY);
+
+        // Clear every level that this just emptied, before flushing anything
+        // and before giving a single frame back. The ordering is the whole
+        // trap: the CPU caches *internal* nodes of the walk, not only leaves,
+        // so a cached page-directory-pointer entry can still name a page
+        // directory after that directory's entry has been cleared. Hand the
+        // frame back inside that window and the allocator issues it as data
+        // while a speculative walk is still reading it as a page table -- a
+        // wild mapping, minutes later, in code with no connection to this.
+        let mut emptied = [None; 2];
+        let mut count = 0;
+        if table(pt).is_empty() {
+            table(pd).set(addr.pd_index(), Entry::EMPTY);
+            emptied[count] = Some(pt);
+            count += 1;
+
+            if table(pd).is_empty() {
+                table(pdpt).set(addr.pdpt_index(), Entry::EMPTY);
+                emptied[count] = Some(pd);
+                count += 1;
+            }
+        }
+
+        // The unwind stops there. A PML4 entry, once added, is never removed --
+        // an emptied page-directory-pointer table is 4 KiB kept per 512 GiB
+        // region ever touched, and that is a cheap price for two things.
+        //
+        // The direct map is PML4 slot 256, and every table in this file is
+        // reached *through* the direct map; a store that could clear that entry
+        // is a store that could brick the mapper. And phase 7 gives each process
+        // its own PML4 with the kernel's upper slots copied in. Adding a kernel
+        // slot after that merely means an existing process cannot see the new
+        // mapping. Removing one leaves every process pointing at a freed frame.
+        // Those are not the same kind of wrong.
+
+        // One `invlpg` covers the whole chain. The SDM defines it as
+        // invalidating every paging-structure-cache entry that would be used to
+        // translate this address, and the entries just cleared are exactly
+        // that chain.
         unsafe { cpu::invlpg(addr.as_u64()) };
+
+        for frame in emptied[..count].iter().flatten() {
+            // An adopted space -- one built by `active()` from cr3 -- never
+            // counted the tables it inherited, so it has nothing to subtract.
+            // Loud rather than saturating: a count that went negative here
+            // would mean the walk above freed something it did not allocate.
+            assert!(
+                self.tables > 0,
+                "freed a page table from a space that never counted one",
+            );
+            self.tables -= 1;
+            super::free(*frame);
+        }
+
         Ok(leaf.frame())
     }
 
