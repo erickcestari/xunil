@@ -2,6 +2,10 @@ pub mod cpu;
 pub mod gdt;
 pub mod idt;
 pub mod port;
+// Only the test build reports through the debug-exit device; a normal boot has
+// nothing to say to it.
+#[cfg(feature = "selftest")]
+pub mod qemu;
 pub mod trap;
 
 use xnuil_boot_info::BootInfo;

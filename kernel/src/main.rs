@@ -14,11 +14,15 @@ mod backtrace;
 mod console;
 mod drivers;
 mod report;
+#[cfg(feature = "selftest")]
+#[macro_use]
+mod selftest;
 mod sync;
 
 use xnuil_boot_info::BootInfo;
 
 use arch::x86_64::cpu;
+#[cfg(not(feature = "selftest"))]
 use console::framebuffer::Color;
 
 /// Entry point. The bootloader `jmp`s here with a [`BootInfo`] in `rdi`, on a
@@ -44,14 +48,23 @@ extern "sysv64" fn kmain(boot_info: &'static BootInfo) -> ! {
     // From here on a fault is reported rather than fatal to the machine.
     unsafe { arch::x86_64::init(boot_info) };
 
-    report::boot(boot_info, serial_present, true);
+    // The test build wants this context too -- a failing fault test is much
+    // easier to read next to cr3 and the memory totals -- just without the
+    // forty-line region dump.
+    report::boot(boot_info, serial_present, !cfg!(feature = "selftest"));
 
-    println!();
-    console::set_color(Color::YELLOW);
-    println!("phase 1 complete: halting.");
-    console::set_color(Color::WHITE);
+    #[cfg(feature = "selftest")]
+    selftest::run();
 
-    cpu::halt_forever()
+    #[cfg(not(feature = "selftest"))]
+    {
+        println!();
+        console::set_color(Color::YELLOW);
+        println!("phase 1 complete: halting.");
+        console::set_color(Color::WHITE);
+
+        cpu::halt_forever()
+    }
 }
 
 #[panic_handler]
@@ -60,5 +73,9 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     // happened while it was held, and hanging on it would lose the message.
     console::_print_panic(format_args!("\nxnuil PANIC: {info}\n"));
     backtrace::print_here();
+
+    #[cfg(feature = "selftest")]
+    arch::x86_64::qemu::exit(arch::x86_64::qemu::EXIT_FAILURE);
+    #[cfg(not(feature = "selftest"))]
     cpu::halt_forever()
 }

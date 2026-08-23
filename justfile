@@ -16,14 +16,24 @@ boot_efi      := "target/" + boot_target + "/release/xnuil-boot.efi"
 
 # The ESP is handed to QEMU as a directory. Its vvfat driver presents it to the
 # firmware as a FAT volume, which is why no mkfs.fat is needed to iterate.
-qemu := "qemu-system-x86_64" \
+qemu_base := "qemu-system-x86_64" \
     + " -machine q35" \
     + " -net none" \
-    + " -no-reboot -no-shutdown" \
+    + " -no-reboot" \
     + " -drive if=pflash,unit=0,format=raw,readonly=on,file=" + ovmf_code \
     + " -drive if=pflash,unit=1,format=raw,file=build/OVMF_VARS.fd" \
     + " -drive format=raw,file=fat:rw:build/esp" \
+    + " -device isa-debug-exit,iobase=0xf4,iosize=0x04" \
     + " -serial stdio"
+
+# Interactive runs keep -no-shutdown so a triple fault leaves the machine
+# stopped for inspection instead of vanishing into a reset.
+qemu := qemu_base + " -no-shutdown"
+
+# The test run must NOT: -no-shutdown makes QEMU pause on a guest shutdown
+# request rather than exit, and that swallows the debug-exit device -- the
+# tests all pass and the run then hangs until the timeout kills it.
+qemu_test := qemu_base + " -display none"
 
 default: run
 
@@ -61,6 +71,33 @@ run-headless mem="512M": esp
 debug mem="512M": esp
     mkdir -p build
     {{qemu}} -m {{mem}} -s -S -d int,guest_errors,cpu_reset -D build/qemu.log
+
+# The kernel reports through QEMU's debug-exit device, which can only produce
+# odd exit statuses: (code << 1) | 1, so 0x10 becomes 33.
+#
+# Run the kernel self-tests headless and exit with a real status.
+test mem="512M": boot
+    #!/usr/bin/env bash
+    set -uo pipefail
+    cargo build -p xnuil --release --features selftest
+    mkdir -p build/esp/EFI/BOOT build/esp/xnuil
+    cp {{boot_efi}}   build/esp/EFI/BOOT/BOOTX64.EFI
+    cp {{kernel_elf}} build/esp/xnuil/kernel.elf
+    test -f build/OVMF_VARS.fd || cp {{ovmf_vars}} build/OVMF_VARS.fd
+    # stdin is /dev/null on purpose. `timeout` runs its child in a NEW process
+    # group, so from an interactive shell qemu ends up in a background group;
+    # `-serial stdio` then calls tcsetattr() to raw-mode the terminal, which
+    # from a background group raises SIGTTOU and STOPS qemu before it executes
+    # anything. The run produces no output at all and dies at the timeout.
+    # A test run has no business reading the keyboard anyway.
+    timeout 120 {{qemu_test}} -m {{mem}} < /dev/null
+    status=$?
+    case $status in
+      33) echo "PASS"; exit 0 ;;
+      35) echo "FAIL: a test reported failure"; exit 1 ;;
+      124) echo "FAIL: timed out, the kernel never reported"; exit 1 ;;
+      *)  echo "FAIL: qemu exited $status"; exit 1 ;;
+    esac
 
 # Resolve a kernel address from a backtrace to a file and line.
 sym +addresses:

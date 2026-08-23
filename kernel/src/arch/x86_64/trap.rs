@@ -164,6 +164,13 @@ pub static STUBS: [unsafe extern "C" fn(); 256] = stubs![
 
 /// Called by `isr_common` with the frame that is live on the stack.
 extern "C" fn dispatch(frame: &mut TrapFrame) {
+    // Fault recovery, consulted before anything prints. Phase 7 generalises this
+    // into a real exception table for copies to and from user pointers.
+    #[cfg(feature = "selftest")]
+    if crate::selftest::intercept(frame) {
+        return;
+    }
+
     match frame.vector as usize {
         BREAKPOINT => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
@@ -179,6 +186,9 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
 fn double_fault(frame: &TrapFrame) -> ! {
     // A double fault is abort-class: the state that caused it is not
     // recoverable and `iretq` is not an option.
+    #[cfg(feature = "selftest")]
+    crate::selftest::double_fault_hook(frame);
+
     report(frame);
     if in_double_fault_stack(frame) {
         println!("  the interrupted stack was unusable; this ran on IST1");
@@ -192,6 +202,9 @@ fn fatal(frame: &TrapFrame) -> ! {
 }
 
 fn halt() -> ! {
+    #[cfg(feature = "selftest")]
+    super::qemu::exit(super::qemu::EXIT_FAILURE);
+    #[cfg(not(feature = "selftest"))]
     cpu::halt_forever()
 }
 
