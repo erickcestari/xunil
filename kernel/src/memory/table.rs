@@ -75,7 +75,13 @@ pub enum Caching {
     WriteBack,
     /// PAT slot 1.
     WriteThrough,
-    /// PAT slot 3. What MMIO gets when there is nothing better.
+    /// PAT slot 3: strong uncacheable. What MMIO gets.
+    ///
+    /// Distinct from slot 2's `UC-`, which looks identical from Rust and is
+    /// not: `UC-` is the weaker kind that an MTRR is allowed to override into
+    /// write-combining. Device registers need the kind nothing can override --
+    /// the SDM requires it for the local APIC page specifically -- so this
+    /// selects slot 3 by setting `PWT` as well as `PCD`.
     Uncached,
     /// PAT slot 4, which `memory::paging` reprograms from write-back.
     ///
@@ -252,6 +258,8 @@ impl Entry {
             0 => Caching::WriteBack,
             1 => Caching::WriteThrough,
             4 => Caching::WriteCombining,
+            // 2 is `UC-` and 3 is `UC`. Nothing here asks for the difference on
+            // the way back out, and both are uncacheable.
             _ => Caching::Uncached,
         }
     }
@@ -282,9 +290,10 @@ impl Entry {
         bits |= match caching {
             Caching::WriteBack => 0,
             Caching::WriteThrough => BIT_WRITE_THROUGH,
-            Caching::Uncached => BIT_NO_CACHE,
+            // Both bits: PCD alone is index 2, which is `UC-`.
+            Caching::Uncached => BIT_NO_CACHE | BIT_WRITE_THROUGH,
             Caching::WriteCombining if pat_available() => pat_bit(size),
-            Caching::WriteCombining => BIT_NO_CACHE,
+            Caching::WriteCombining => BIT_NO_CACHE | BIT_WRITE_THROUGH,
         };
         Self(bits)
     }
