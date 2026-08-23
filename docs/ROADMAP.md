@@ -540,13 +540,109 @@ empty on purpose. 63 self-tests, up from 50.
 > configuration found an unused parameter waiting in it, and every cfg-gated
 > inspection helper since has been kept honest by it.
 
-## Phase 8 — PS/2 keyboard
+## Phase 8 — PS/2 keyboard ✅
 
-The 8042 controller on ports `0x60` and `0x64`, IRQ1, scancode set 1 decoded to
-keycodes, modifier tracking, a ring buffer, and a blocking `read()`.
+The 8042 on `0x60` and `0x64`, IRQ1 routed through the I/O APIC where there is
+one and the 8259 where there is not, scancode set 1 decoded in a task, and a
+`read()` that genuinely sleeps. Typing echoes. 68 self-tests, up from 63.
 
-> The handler stays short: push the scancode and get out. Decoding belongs in a
-> task, not in an interrupt.
+It is the first phase where the kernel waits for a human, which means it is the
+first with a `Blocked` task state and the first where doing nothing is a
+decision rather than the end of the program.
+
+> **A missing end-of-interrupt takes the clock with it.** The keyboard's vector
+> `0x21` and the timer's `0x20` are in the same APIC priority class, so an
+> in-service bit that is never cleared stops the timer too. Phase 5 built two
+> clocks to make a missed EOI visible; this is the same failure arriving through
+> a device that did not exist then, and the symptom is not "the keyboard stopped"
+> but "the machine stopped".
+>
+> **Which found a real bug in `idle`, three phases old.** It halts when the tick
+> has advanced and interrupts are on — and "the tick advanced" is a fact about
+> the past. After the timer dies it is still true exactly once, and that once is
+> the `hlt` that never returns. Injecting the missing EOI produced a silent
+> timeout rather than a red test, which is the outcome `docs/TESTING.md` says to
+> treat as a second bug. Idle now also refuses to halt while anything is in
+> service, and the same injection reports four named failures instead.
+>
+> **The tests press keys from inside the kernel.** There is no way in from
+> outside: `just test` runs `-display none` with stdin from `/dev/null`, and the
+> stdin part is deliberate — `timeout` plus `-serial stdio` on an interactive
+> terminal gets QEMU SIGTTOU'd before it executes an instruction. 8042 command
+> `0xd2` writes a byte into the controller's output buffer as though the keyboard
+> had sent it, IRQ and all, so the case exercises the real controller, the real
+> interrupt and the real decoder rather than a synthetic push into a ring.
+>
+> **The FADT was not merely unqueried, it was unparsed.** Phase 5's note reads as
+> though `IAPC_BOOT_ARCH` were sitting there waiting; `acpi.rs` knew one
+> signature. The field needs two separate guards — revision at least 3, because
+> it did not exist before ACPI 2.0 and the bytes at offset 109 in an older table
+> are the tail of `DAY_ALRM`, `MON_ALRM` and `CENTURY`; and a length check,
+> because a table can be truncated at any revision. It gates *probing*, not
+> believing: a device that answers its own self-test is better evidence than a
+> firmware flag, and the flag's real job is knowing whether poking `0x64` is safe
+> on a machine where those ports might be something else.
+>
+> **The 8259 is not a fallback on the APIC path.** `apic::init` masks `LINT0`,
+> which is the wire the legacy controller reaches an APIC-enabled CPU through, so
+> unmasking IRQ1 there produces a keyboard that never interrupts and no
+> indication why. Either the I/O APIC is programmed or there is no keyboard.
+> The `acpi=off` path is a different route rather than a degraded one: no MADT,
+> so the local APIC is never enabled and the 8259 talks to the CPU directly.
+>
+> **One vector, two acknowledgements.** `pic::MASTER_BASE + 1` is `0x21`, so IRQ1
+> through the 8259 lands there by construction and the I/O APIC is told the same
+> number — one dispatch arm, and a handler that does not know which controller
+> delivered it. What differs is the EOI, chosen by the route rather than by the
+> vector, which is the shape `time::on_tick` already had for a timer that may be
+> either.
+>
+> **Read the data port unconditionally, before the status register.** A handler
+> that checks "is there anything there?" and returns early leaves the byte in the
+> buffer on any controller that disagrees — and a full output buffer is a
+> controller that never raises IRQ1 again. One keystroke works and then the
+> keyboard is dead.
+>
+> **Set the translate bit rather than inheriting it.** The 8042 can turn set 2
+> into set 1, and the alternative is asking the keyboard to switch sets with a
+> command real hardware is entitled to ignore. A keyboard that ignores it answers
+> in set 2 while the decoder reads set 1, which is not a failure — it is wrong
+> letters.
+>
+> **Caps lock is a latch and shift is a level**, which is why they cannot share a
+> branch however similar they look, and shift *inverts* caps rather than
+> overriding it. Both are one line and both are wrong in a way nobody notices
+> until they type a capital.
+>
+> **The ring drops rather than waits.** A handler that waited for room would be
+> waiting for a task that cannot run until it returns, which on one CPU is a
+> machine that stops. Dropping is counted and the count is on the report,
+> because a dropped scancode and a decoder that lost a key are the same thing
+> from the console.
+>
+> **`wake_all` rather than a waiter set**, and the tempting representation is the
+> wrong one: a 64-bit mask indexed by `TaskId` looks exact and is not, because
+> `MAX_TASKS` bounds what a fault dump can *name*, not what can exist. Waking
+> everything needs no structure, and `wait_until`'s recheck loop is what makes it
+> correct. It stops being free with many waiters, which is when to write the set.
+>
+> **The lost wakeup is the failure with no symptom.** Check the condition, and
+> before the state can become `Blocked` the interrupt arrives, wakes nobody, and
+> is gone. Nothing faults, nothing prints, the boot report is perfect, and the
+> keyboard does nothing. `IF` stays clear from the check to the switch — not a
+> lock, because the invariant in `sync` is that no lock is ever held across a
+> context switch, and this one switches on purpose.
+>
+> **A hardcoded task count went stale the moment a task stopped exiting.**
+> `sched: exited tasks are not scheduled` waited for the census to fall to two.
+> The decoder is `Blocked` forever by design, so the floor is now computed rather
+> than written down — otherwise the case goes red for a reason unrelated to what
+> it tests.
+
+Wants: the 8259's in-service register is readable through an OCW3 and `idle`
+does not read it, so the fallback path can still wedge the way the APIC path no
+longer does. Reaping exited tasks is now unblocked — the machinery phase 6 asked
+for exists — and still wants an `unmap_pages` that does not.
 
 ## Phase 9 — the shell
 

@@ -400,6 +400,81 @@ memory is reused` green — which is the point of having both. Making `dealloc` 
 no-op turns both red. Skipping the page-table unwind in `unmap` turns `paging:
 unmapping frees the page tables` red.
 
+## Pressing a key without a keyboard
+
+There is no way into `just test` from outside. It runs `-display none`, there is
+no QMP socket and no `-monitor`, and stdin is `< /dev/null` on purpose -- see the
+SIGTTOU note above, which is what happens if you give QEMU a terminal it can put
+into raw mode while `timeout` has it in a background process group.
+
+So the keyboard cases press keys from inside the guest. 8042 command `0xd2`
+writes the next byte sent to `0x60` into the controller's *output* buffer, as
+though the keyboard had produced it -- IRQ1 and all:
+
+```rust
+unsafe { ps2::inject(0x1e) };   // 'a' pressed
+unsafe { ps2::inject(0x9e) };   // 'a' released
+```
+
+What that exercises is the real controller raising a real interrupt into the
+real handler, ring and decoder task. It is not a synthetic push into the queue,
+which is the version that would pass with the interrupt controller unprogrammed.
+
+`ps2::inject` is behind `--features selftest`. A kernel that can forge its own
+input is a kernel carrying a keylogger's worth of machinery for no reason.
+
+The decoder itself is tested as a pure function -- `Decoder::new()` and `feed()`
+over a table of cases -- because pressing forty keys through an interrupt apiece
+would test the same wire forty times and the table no better.
+
+## When the injected bug stops the machine
+
+Phase 8's missing-end-of-interrupt injection is the sharpest instance so far of
+"an injected fault that produces the wrong failure has found a second bug".
+
+Deleting the keyboard's EOI should turn `keyboard: an injected scancode becomes
+a key` red. It timed the whole suite out instead, with `the kernel never
+reported` -- and the last line printed was the case *before* the one expected to
+fail, which is the least informative place to stop.
+
+The chain: the keyboard's vector `0x21` and the timer's `0x20` sit in the same
+APIC priority class, so an in-service bit that is never cleared stops the timer
+as well. `idle` then halts, because it halts whenever the tick has advanced and
+interrupts are on -- and after the timer dies that is still true exactly once.
+That once is a `hlt` waiting for an interrupt that cannot arrive.
+
+Confirmed by injecting *both*: with idle's `hlt` removed as well, the same
+missing EOI produced four named failures naming the keyboard, the tick, `sleep`
+and preemption. So idle now also declines to halt while anything is in service,
+and the single injection reports properly:
+
+```
+  [FAIL] keyboard: an injected scancode becomes a key
+  [FAIL] timer: the tick advances
+  [FAIL] timer: sleep waits at least as long as asked
+  [FAIL] sched: preemption happens without yielding
+  64 passed, 4 failed
+```
+
+Which is the same lesson phase 5 learned about `sleep` and phase 6 learned about
+`idle`, arriving for a third time through a device neither of them had: **if the
+kernel can halt while the thing that would wake it is broken, a test failure
+becomes a timeout, and a timeout says nothing.**
+
+## Testing something that has to be asleep
+
+`sched: a blocked task is not scheduled` is the phase 8 case worth copying the
+shape of, because the obvious version cannot fail.
+
+Checking that a blocked task makes no progress passes for a task that merely has
+nothing to do -- and "nothing to do" is exactly what a yield loop looks like from
+outside. Both spend their turns; only one of them costs anything.
+
+So it asserts the *state*: `for_each` reports `Blocked`, and the counter the task
+would bump is still zero after fifty yields. Replace `wait_until` with a
+`yield_now` loop and the counter half still passes while the state half goes red,
+which is the distinction the test exists to draw.
+
 ## Reading a backtrace
 
 Faults and panics print frame addresses, not symbols — resolving them in-kernel
