@@ -14,13 +14,22 @@ pub mod table;
 
 use xnuil_boot_info::BootInfo;
 
-pub use addr::{Frame, Page, PhysAddr, VirtAddr};
+pub use addr::{Frame, Page, VirtAddr};
 pub use frame::Stats;
 
 use crate::sync::SpinLock;
 use frame::BitmapAllocator;
+use paging::{AddressSpace, MapError, Translation};
+use table::{Caching, Flags};
 
 static ALLOCATOR: SpinLock<Option<BitmapAllocator>> = SpinLock::new(None);
+
+/// The address space the kernel built for itself, published by `paging::init`
+/// once the CPU is actually on it.
+///
+/// Locked after `ALLOCATOR` is *not* an option: see the lock-order note in
+/// `paging`. Mapping allocates, so this lock is taken first and always.
+static KERNEL_SPACE: SpinLock<Option<AddressSpace>> = SpinLock::new(None);
 
 /// Build the frame allocator from the bootloader's memory map.
 ///
@@ -68,4 +77,58 @@ pub fn stats() -> Stats {
 /// Where the bitmap placed itself, as `(start, byte length)`.
 pub fn bitmap_location() -> (Frame, u64) {
     with(|allocator| allocator.bitmap_location())
+}
+
+/// Hand the finished address space over to the module, once it is live.
+///
+/// Private to the crate and called exactly once, from `paging::init`. Taking
+/// the lock only at the end is deliberate: the build and the pre-flight are the
+/// slow parts and neither needs it.
+fn publish_kernel_space(space: AddressSpace) {
+    *KERNEL_SPACE.lock() = Some(space);
+}
+
+/// Panics if paging has not been initialised, for the same reason [`with`] does.
+fn with_space<R>(f: impl FnOnce(&mut AddressSpace) -> R) -> R {
+    let mut guard = KERNEL_SPACE.lock();
+    let space = guard.as_mut().expect("address space used before init");
+    f(space)
+}
+
+/// What `addr` resolves to, or `None` if nothing maps it.
+pub fn translate(addr: VirtAddr) -> Option<Translation> {
+    with_space(|space| space.translate(addr))
+}
+
+/// The frame holding the kernel's PML4. Should equal `cr3`.
+pub fn kernel_root() -> Frame {
+    with_space(|space| space.root())
+}
+
+/// Frames the kernel spent on its own page tables.
+pub fn table_frames() -> usize {
+    with_space(|space| space.tables())
+}
+
+/// # Safety
+/// Changes what an address means; see [`paging::AddressSpace::map`].
+pub unsafe fn map(
+    page: Page,
+    frame: Frame,
+    flags: Flags,
+    caching: Caching,
+) -> Result<(), MapError> {
+    with_space(|space| unsafe { space.map(page, frame, flags, caching) })
+}
+
+/// # Safety
+/// See [`paging::AddressSpace::protect`].
+pub unsafe fn protect(page: Page, flags: Flags, caching: Caching) -> Result<(), MapError> {
+    with_space(|space| unsafe { space.protect(page, flags, caching) })
+}
+
+/// # Safety
+/// See [`paging::AddressSpace::unmap`].
+pub unsafe fn unmap(page: Page) -> Result<Frame, MapError> {
+    with_space(|space| unsafe { space.unmap(page) })
 }

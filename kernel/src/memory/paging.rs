@@ -22,9 +22,12 @@
 
 use core::fmt;
 
+use xnuil_boot_info::{BootInfo, MemoryRegion};
+
 use super::addr::{Frame, Page, PhysAddr, VirtAddr};
 use super::table::{Caching, ENTRIES, Entry, Flags, Level, PageSize, PageTable};
 use crate::arch::x86_64::cpu;
+use crate::println;
 
 /// Work out what this CPU can express in a page-table entry, and make sure it
 /// really can.
@@ -518,4 +521,299 @@ fn leaf_translation(entry: Entry, addr: VirtAddr, size: PageSize) -> Translation
         caching: entry.caching(size),
         size,
     }
+}
+
+/// How far the direct map has to reach.
+///
+/// `boot_info.max_phys` is the bootloader's answer and normally the whole story.
+/// It is treated as advisory and clamped upward anyway, because the failure mode
+/// is asymmetric: too large costs one page directory per extra GiB, and too
+/// small loses the framebuffer -- which sits at 2 GiB while RAM ends at 510 MiB,
+/// so anything derived from "the top of RAM" drops it. The first `println!`
+/// after the switch would then fault inside the framebuffer write, with the
+/// console lock held, and produce no output at all.
+fn direct_map_span(boot_info: &BootInfo) -> u64 {
+    let mut span = boot_info.max_phys;
+
+    let mut reach = |phys: u64, len: u64| span = span.max(phys + len);
+    reach(framebuffer_start(boot_info), framebuffer_len(boot_info));
+    reach(
+        boot_info.regions_ptr - boot_info.physical_memory_offset,
+        boot_info.regions_len * size_of::<MemoryRegion>() as u64,
+    );
+    reach(
+        boot_info as *const BootInfo as u64 - boot_info.physical_memory_offset,
+        size_of::<BootInfo>() as u64,
+    );
+    let (bitmap, bitmap_bytes) = super::bitmap_location();
+    reach(bitmap.start().as_u64(), bitmap_bytes);
+
+    span.next_multiple_of(PageSize::Size2MiB.bytes())
+}
+
+fn framebuffer_start(boot_info: &BootInfo) -> u64 {
+    if !boot_info.framebuffer.is_present() {
+        return 0;
+    }
+    boot_info.framebuffer.address - boot_info.physical_memory_offset
+}
+
+/// Bytes the framebuffer occupies.
+///
+/// `size` is what the firmware reported; `stride * height * 4` is what
+/// `console::framebuffer` actually indexes. They agree here and need not.
+fn framebuffer_len(boot_info: &BootInfo) -> u64 {
+    let fb = &boot_info.framebuffer;
+    if !fb.is_present() {
+        return 0;
+    }
+    fb.size.max(fb.stride as u64 * fb.height as u64 * 4)
+}
+
+/// Lay out the address space the kernel wants to live in.
+///
+/// Deliberately built *inactive*: nothing here edits tables the CPU is walking,
+/// so a half-finished tree is inert rather than fatal, and the whole thing
+/// becomes live in one store to `cr3` or not at all.
+fn build_kernel(boot_info: &BootInfo, live: &AddressSpace) -> Result<AddressSpace, MapError> {
+    let mut space = AddressSpace::new()?;
+    let span = direct_map_span(boot_info);
+    let large = PageSize::Size2MiB.bytes();
+
+    // 1. The identity map, same as the bootloader's and for the same reason it
+    //    is not NX. Nothing in the kernel needs it; it is here so that this
+    //    commit changes exactly one thing -- which tables the CPU walks -- and
+    //    the next one changes the other.
+    unsafe {
+        space.map_large_range(
+            VirtAddr::new(0),
+            PhysAddr::ZERO,
+            span,
+            Flags::WRITABLE | Flags::EXECUTABLE,
+            Caching::WriteBack,
+        )?
+    };
+
+    // 2. The direct map. Write-back everywhere except the framebuffer, which is
+    //    MMIO and gets the same uncached treatment the bootloader gave it.
+    //    Deciding the memory type inside the loop keeps it in one place; phase
+    //    3's PAT commit changes this line and nothing else.
+    let fb_start = framebuffer_start(boot_info) & !(large - 1);
+    let fb_end = (framebuffer_start(boot_info) + framebuffer_len(boot_info)).next_multiple_of(large);
+    let mut offset = 0u64;
+    while offset < span {
+        let caching = if framebuffer_len(boot_info) != 0 && (fb_start..fb_end).contains(&offset) {
+            Caching::Uncached
+        } else {
+            Caching::WriteBack
+        };
+        unsafe {
+            space.map_large(
+                Page::containing_large(VirtAddr::new(boot_info.physical_memory_offset + offset)),
+                Frame::containing(PhysAddr::new(offset)),
+                Flags::WRITABLE,
+                caching,
+            )?
+        };
+        offset += large;
+    }
+
+    // 3. The image, one 4 KiB range per section, so the linker script's
+    //    permission split survives into tables the kernel wrote rather than only
+    //    into tables it was handed.
+    for section in crate::layout::sections() {
+        let mut flags = Flags::NONE;
+        if section.writable {
+            flags = flags | Flags::WRITABLE;
+        }
+        if section.executable {
+            flags = flags | Flags::EXECUTABLE;
+        }
+        let phys = boot_info.kernel_phys_base + (section.start.as_u64() - boot_info.kernel_virt_base);
+        unsafe {
+            space.map_range(
+                section.start,
+                PhysAddr::new(phys),
+                section.len(),
+                flags,
+                Caching::WriteBack,
+            )?
+        };
+    }
+
+    // 4. The stack, and nothing below it. Its physical frames are not in the
+    //    handoff, so they come from asking the tables we are still running on --
+    //    which is `translate` doing real work rather than being tested.
+    let (low, high) = boot_info.kernel_stack_range();
+    let mut virt = low;
+    while virt < high {
+        let page = Page::containing(VirtAddr::new(virt));
+        let frame = live
+            .translate(page.start())
+            .ok_or(MapError::NotMapped(page))?
+            .frame;
+        unsafe { space.map(page, frame, Flags::WRITABLE, Caching::WriteBack)? };
+        virt += Page::SIZE;
+    }
+
+    Ok(space)
+}
+
+/// A translation, or the absence of one, in the form a failure wants to read in.
+struct Resolved(Option<Translation>);
+
+impl fmt::Display for Resolved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(t) => write!(f, "{:#018x}", t.phys.as_u64()),
+            None => f.write_str("unmapped"),
+        }
+    }
+}
+
+/// A range the kernel cannot survive losing, and whether it should be mapped.
+struct Requirement {
+    name: &'static str,
+    start: VirtAddr,
+    len: u64,
+    mapped: bool,
+}
+
+/// Prove the new address space is safe to switch to, before switching to it.
+///
+/// Every range below is translated through both trees and required to give the
+/// same physical address. Comparing against the live tables rather than against
+/// hand-written expectations is what makes this worth writing: there is nothing
+/// to get out of date, and "these two agree everywhere it matters" is exactly
+/// the claim `mov cr3` is about to bet the machine on.
+///
+/// It is also the proof that dropping the identity map is safe. Everything in
+/// the list is a higher-half address; if they all still resolve, nothing that
+/// matters was reaching memory through a low one.
+///
+/// Without this, a missing mapping is a triple fault on the next instruction
+/// fetch: no output, no backtrace, and `-no-reboot` turns it into a QEMU exit
+/// status of 0. With it, it is a panic that names the range.
+fn preflight(new: &AddressSpace, live: &AddressSpace, boot_info: &BootInfo) -> bool {
+    let (stack_low, stack_high) = boot_info.kernel_stack_range();
+    let (bitmap, bitmap_bytes) = super::bitmap_location();
+    let rsp = cpu::read_rsp();
+
+    let sections = crate::layout::sections();
+    let mut requirements = [const { None }; 16];
+    let mut count = 0;
+    let mut require = |name, start: VirtAddr, len| {
+        requirements[count] = Some(Requirement {
+            name,
+            start,
+            len,
+            mapped: true,
+        });
+        count += 1;
+    };
+
+    for section in &sections {
+        require(section.name, section.start, section.len());
+    }
+    require("stack", VirtAddr::new(stack_low), stack_high - stack_low);
+    // The stack is in the list above, but the pointer we are standing on gets
+    // its own line: it is the one address where being wrong is unrecoverable
+    // rather than merely fatal.
+    require("rsp", VirtAddr::new(rsp), 1);
+    require("boot info", VirtAddr::new(boot_info as *const BootInfo as u64), size_of::<BootInfo>() as u64);
+    require(
+        "regions",
+        VirtAddr::new(boot_info.regions_ptr),
+        boot_info.regions_len * size_of::<MemoryRegion>() as u64,
+    );
+    require(
+        "frame bitmap",
+        VirtAddr::from_phys(bitmap.start()),
+        bitmap_bytes,
+    );
+    if boot_info.framebuffer.is_present() {
+        require(
+            "framebuffer",
+            VirtAddr::new(boot_info.framebuffer.address),
+            framebuffer_len(boot_info),
+        );
+    }
+    // The tree has to be able to see itself: every later `map` reaches these
+    // tables through the direct map, so a direct map that does not cover them
+    // is a kernel that can never map anything again.
+    require(
+        "the new pml4",
+        VirtAddr::from_phys(new.root().start()),
+        Page::SIZE,
+    );
+
+    // And one range that must *not* be mapped.
+    requirements[count] = Some(Requirement {
+        name: "stack guard",
+        start: VirtAddr::new(stack_low - Page::SIZE),
+        len: Page::SIZE,
+        mapped: false,
+    });
+    count += 1;
+
+    let mut ok = true;
+    for requirement in requirements[..count].iter().flatten() {
+        let mut offset = 0u64;
+        while offset < requirement.len {
+            let addr = VirtAddr::new(requirement.start.as_u64() + offset);
+            let want = live.translate(addr);
+            let got = new.translate(addr);
+
+            let agrees = match (requirement.mapped, want, got) {
+                (true, Some(want), Some(got)) => want.phys.as_u64() == got.phys.as_u64(),
+                (false, _, None) => true,
+                _ => false,
+            };
+            if !agrees {
+                println!(
+                    "  preflight: {} at {:#018x}: was {}, would be {}",
+                    requirement.name,
+                    addr.as_u64(),
+                    Resolved(want),
+                    Resolved(got),
+                );
+                ok = false;
+            }
+            offset += Page::SIZE;
+        }
+    }
+
+    ok
+}
+
+/// Build the kernel's own address space and move onto it.
+///
+/// # Safety
+/// Call once, from `kmain`, after `memory::init` -- the tables come from the
+/// frame allocator -- and after `arch::x86_64::init`, so that a bug in the
+/// walker is a page-fault dump rather than a triple fault. The same argument
+/// phase 2 made for the allocator, one level up.
+pub unsafe fn init(boot_info: &BootInfo) {
+    let live = unsafe { AddressSpace::active() };
+    let space = match build_kernel(boot_info, &live) {
+        Ok(space) => space,
+        Err(error) => panic!("could not build the kernel address space: {error:?}"),
+    };
+
+    if !preflight(&space, &live, boot_info) {
+        panic!("the kernel address space is missing something it cannot lose");
+    }
+
+    // These two lines are here rather than in `report.rs` on purpose: if the
+    // machine dies in between them, the last thing on the serial port locates
+    // the fault to a single instruction.
+    println!(
+        "  switching to pml4 {:#018x} ({} table frames)",
+        space.root().start().as_u64(),
+        space.tables(),
+    );
+    unsafe { space.activate() };
+    println!("  on the kernel's own tables");
+
+    super::publish_kernel_space(space);
 }

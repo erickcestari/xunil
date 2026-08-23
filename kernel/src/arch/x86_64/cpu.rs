@@ -156,6 +156,20 @@ unsafe fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
 
 read_control_register!(read_cr2, "cr2");
 
+/// The current stack pointer.
+///
+/// Only meaningful as "somewhere inside the stack in use right now" -- by the
+/// time the caller reads it, `rsp` has already moved. That is enough for the
+/// one thing it is for: checking that the stack is mapped where it is expected
+/// to be.
+pub fn read_rsp() -> u64 {
+    let value: u64;
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
 pub fn read_rflags() -> u64 {
     let value: u64;
     unsafe {

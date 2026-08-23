@@ -55,6 +55,13 @@ extern "sysv64" fn kmain(boot_info: &'static BootInfo) -> ! {
     // the same bug after it is a page fault with cr2 and a backtrace.
     unsafe { memory::init(boot_info) };
 
+    // Same argument, one level up: the mapper allocates the frames it builds
+    // tables out of, so it runs after the allocator, and it checks the address
+    // space it is about to move onto before it moves onto it.
+    println!();
+    println!("paging");
+    unsafe { memory::paging::init(boot_info) };
+
     // The test build wants this context too -- a failing fault test is much
     // easier to read next to cr3 and the memory totals -- just without the
     // forty-line region dump.

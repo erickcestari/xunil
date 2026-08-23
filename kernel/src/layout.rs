@@ -1,4 +1,5 @@
-//! Where the kernel image is, according to the linker.
+//! Where things are: the kernel image, and the virtual address space it lives
+//! in.
 //!
 //! The bootloader derives the image's page permissions from the ELF program
 //! headers, but the kernel never sees those: it is handed a base address and a
@@ -10,6 +11,13 @@
 //! `.data` would have to be both writable and executable.
 
 use crate::memory::VirtAddr;
+
+/// A slice of address space nothing else claims, for mapping something
+/// temporarily and proving it worked.
+///
+/// PML4 slot 510: below the kernel's own slot 511 and a long way above the
+/// direct map's 256, so a mistake here cannot land on anything that matters.
+pub const SCRATCH_BASE: VirtAddr = VirtAddr::new(0xffff_ff00_0000_0000);
 
 // Addresses, not objects. A linker symbol has no value, only a location, so
 // every use below goes through `&raw const` -- reading one would load whatever
