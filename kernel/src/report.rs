@@ -386,6 +386,13 @@ fn report_handoff(machine: &Machine) {
     );
     println!("  stack top     {:#018x}", machine.kernel_stack_top);
     println!("  rsdp          {:#018x}", machine.rsdp_addr);
+    match machine.initrd.len() {
+        0 => println!("  initrd        none"),
+        len => println!(
+            "  initrd        {:#018x} ({len} bytes)",
+            machine.initrd.as_ptr() as u64
+        ),
+    }
     println!("  system table  {:#018x}", machine.uefi_system_table);
 
     let fb = &machine.framebuffer;
@@ -540,10 +547,11 @@ fn report_heap() {
     println!("  box at        {boxed_addr:#018x}   vec contents ok={sane}   live={live}");
 }
 
-const ALL_KINDS: [MemoryKind; 11] = [
+const ALL_KINDS: [MemoryKind; 12] = [
     MemoryKind::Usable,
     MemoryKind::Bootloader,
     MemoryKind::BootInfo,
+    MemoryKind::Initrd,
     MemoryKind::KernelAndStack,
     MemoryKind::PageTables,
     MemoryKind::Framebuffer,

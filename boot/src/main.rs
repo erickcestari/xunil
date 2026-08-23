@@ -22,7 +22,9 @@ use xnuil_boot_info::{
     PHYSICAL_MEMORY_OFFSET,
 };
 
-use handoff::{FramebufferRange, MT_BOOT_INFO, MT_KERNEL_IMAGE, MT_KERNEL_STACK, MT_PAGE_TABLES};
+use handoff::{
+    FramebufferRange, MT_BOOT_INFO, MT_INITRD, MT_KERNEL_IMAGE, MT_KERNEL_STACK, MT_PAGE_TABLES,
+};
 use paging::{LARGE_PAGE_SIZE, NO_CACHE, NO_EXECUTE, PAGE_SIZE, PRESENT, PageTables, WRITABLE};
 use uefi::boot_services::BootServices;
 use uefi::file::{File, LOADED_IMAGE_GUID, LoadedImage, SIMPLE_FILE_SYSTEM_GUID, SimpleFileSystem};
@@ -33,6 +35,7 @@ use uefi::{Handle, Status, ascii_to_ucs2};
 
 /// Where the kernel lives on the ESP. Matches what the justfile stages.
 const KERNEL_PATH: &str = "\\xnuil\\kernel.elf";
+const INIT_PATH: &str = "\\xnuil\\init.elf";
 
 /// Stack the kernel is entered on. It sits directly below the kernel image in
 /// virtual memory, with an unmapped guard page beneath it, so a stack overflow
@@ -65,6 +68,8 @@ enum BootError {
         expected: u64,
         actual: usize,
     },
+    /// There is no kernel on the ESP. Fatal, unlike a missing init.
+    MissingKernel,
 }
 
 impl From<Status> for BootError {
@@ -129,6 +134,7 @@ fn boot(image: Handle, system_table: *mut SystemTable) -> Result<(), BootError> 
 
     let (framebuffer, fb_range) = probe_graphics(bs)?;
     let kernel = load_kernel(bs, device_handle)?;
+    let (initrd_ptr, initrd_len) = load_init(bs, device_handle)?;
 
     println!(
         "[boot] kernel phys {:#018x} virt {:#018x} size {:#x} entry {:#018x}",
@@ -199,6 +205,13 @@ fn boot(image: Handle, system_table: *mut SystemTable) -> Result<(), BootError> 
             kernel_size: kernel.size,
             kernel_stack_top: KERNEL_STACK_TOP,
             kernel_stack_size: KERNEL_STACK_SIZE,
+            // Direct-map, like everything else here except `rsdp_addr`.
+            initrd_ptr: if initrd_ptr == 0 {
+                0
+            } else {
+                initrd_ptr + PHYSICAL_MEMORY_OFFSET
+            },
+            initrd_len,
             rsdp_addr: rsdp,
             uefi_system_table: system_table as u64,
             max_phys,
@@ -293,20 +306,30 @@ fn probe_graphics(bs: &BootServices) -> Result<(FramebufferInfo, FramebufferRang
     Ok((framebuffer, range))
 }
 
-/// Read the kernel off the ESP and place its segments.
-fn load_kernel(bs: &BootServices, device: Handle) -> Result<elf::LoadedKernel, BootError> {
+/// Read one file off the ESP into pages of `memory_type`.
+///
+/// Returns `None` when the file is not there, which only the caller can decide
+/// how to feel about: a missing kernel is fatal, a missing init is not.
+fn read_file<'a>(
+    bs: &BootServices,
+    device: Handle,
+    path: &str,
+    memory_type: MemoryType,
+) -> Result<Option<&'a mut [u8]>, BootError> {
     let fs = unsafe { bs.handle_protocol::<SimpleFileSystem>(device, &SIMPLE_FILE_SYSTEM_GUID)? };
 
     let mut root: *mut File = core::ptr::null_mut();
     unsafe { ((*fs).open_volume)(fs, &mut root) }.ok()?;
 
     let mut path_buf = [0u16; 128];
-    let path = ascii_to_ucs2(KERNEL_PATH, &mut path_buf);
-    let file = unsafe { (*root).open(path)? };
+    let ucs2 = ascii_to_ucs2(path, &mut path_buf);
+    let Ok(file) = (unsafe { (*root).open(ucs2) }) else {
+        return Ok(None);
+    };
     let file = unsafe { &mut *file };
 
     let info = unsafe { file.info()? };
-    let buffer = alloc_slice(bs, MemoryType::LOADER_DATA, info.file_size as usize)?;
+    let buffer = alloc_slice(bs, memory_type, info.file_size as usize)?;
     let want = info.file_size as usize;
     let read = unsafe { file.read(&mut buffer[..want])? };
     unsafe { file.close() };
@@ -317,9 +340,35 @@ fn load_kernel(bs: &BootServices, device: Handle) -> Result<elf::LoadedKernel, B
             actual: read,
         });
     }
-    println!("[boot] read {KERNEL_PATH} ({read} bytes)");
+    println!("[boot] read {path} ({read} bytes)");
 
-    Ok(elf::load(bs, &buffer[..read], MT_KERNEL_IMAGE)?)
+    Ok(Some(&mut buffer[..read]))
+}
+
+/// Read the kernel off the ESP and place its segments.
+fn load_kernel(bs: &BootServices, device: Handle) -> Result<elf::LoadedKernel, BootError> {
+    // The kernel is read into LOADER_DATA rather than its own type: `elf::load`
+    // copies the segments out into MT_KERNEL_IMAGE and this buffer is finished
+    // with, so it becomes reclaimable Bootloader memory like everything else.
+    let image = read_file(bs, device, KERNEL_PATH, MemoryType::LOADER_DATA)?
+        .ok_or(BootError::MissingKernel)?;
+    Ok(elf::load(bs, image, MT_KERNEL_IMAGE)?)
+}
+
+/// Read the ring-3 program, if there is one.
+///
+/// Unlike the kernel, this is left exactly where it was read -- as an ELF image
+/// the kernel parses later, in memory labelled so `reclaim` leaves it alone.
+/// Absence is reported and survivable: a kernel that refuses to boot without a
+/// shell is worse than one that says why it has none.
+fn load_init(bs: &BootServices, device: Handle) -> Result<(u64, u64), BootError> {
+    match read_file(bs, device, INIT_PATH, MT_INITRD)? {
+        Some(image) => Ok((image.as_ptr() as u64, image.len() as u64)),
+        None => {
+            println!("[boot] no {INIT_PATH}; the kernel will run without userspace");
+            Ok((0, 0))
+        }
+    }
 }
 
 /// Lay out the address space the kernel wakes up in.

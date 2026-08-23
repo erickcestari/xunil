@@ -20,6 +20,7 @@ pub const MT_KERNEL_IMAGE: MemoryType = MemoryType::custom(0);
 pub const MT_KERNEL_STACK: MemoryType = MemoryType::custom(1);
 pub const MT_PAGE_TABLES: MemoryType = MemoryType::custom(2);
 pub const MT_BOOT_INFO: MemoryType = MemoryType::custom(3);
+pub const MT_INITRD: MemoryType = MemoryType::custom(4);
 
 /// `ExitBootServices` can legitimately fail once if the map key went stale
 /// between fetching the map and the call. More than a couple of rounds means
@@ -64,6 +65,10 @@ fn classify(ty: MemoryType, start: u64, fb: FramebufferRange) -> MemoryKind {
         // the bootloader's page tables, and the `BootInfo` it is still reading
         // lives in here.
         MT_BOOT_INFO => MemoryKind::BootInfo,
+        // Not `Bootloader`, for the same reason `MT_BOOT_INFO` is not: the
+        // kernel reads these bytes long after `reclaim` runs, and releasing a
+        // frame does not zero it -- so the mistake would look like it worked.
+        MT_INITRD => MemoryKind::Initrd,
         _ => MemoryKind::Reserved,
     }
 }

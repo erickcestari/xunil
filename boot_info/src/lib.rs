@@ -23,7 +23,9 @@ pub const BOOT_MAGIC: u64 = 0x584e_5549_4c42_4f4f;
 /// 3: split the handoff buffers out of `Bootloader` into their own kind, so the
 ///    kernel can reclaim the bootloader without freeing the `BootInfo` it is
 ///    still reading; added `max_phys`, the span the bootloader actually mapped.
-pub const BOOT_VERSION: u32 = 3;
+/// 4: added `initrd_ptr` and `initrd_len`, the ring-3 program the bootloader
+///    read off the ESP beside the kernel.
+pub const BOOT_VERSION: u32 = 4;
 
 /// Base of the direct map: every physical address `p` is readable at
 /// `p + PHYSICAL_MEMORY_OFFSET` once we are on our own page tables.
@@ -65,6 +67,15 @@ pub struct BootInfo {
     pub rsdp_addr: u64,
     /// Physical address of the UEFI system table, kept for RuntimeServices.
     pub uefi_system_table: u64,
+    /// The ring-3 program, read off the ESP beside the kernel. A direct-map
+    /// pointer like everything else here, and zero when there was no such file.
+    ///
+    /// The kernel loads this into a process rather than executing it in place,
+    /// so the bytes are an ELF image and not a mapping. Phase 9 turns it into
+    /// an initramfs with more than one file behind the same two fields.
+    pub initrd_ptr: u64,
+    pub initrd_len: u64,
+
     /// One past the highest physical address the bootloader mapped, and so the
     /// span the kernel's own direct map has to reproduce.
     ///
@@ -227,6 +238,9 @@ pub enum MemoryKind {
     /// `Bootloader` precisely so reclaiming that does not free these, which the
     /// kernel is still reading long afterwards.
     BootInfo = 10,
+    /// The ring-3 program the bootloader read off the ESP. Same argument again:
+    /// the kernel reads it after `reclaim` has run.
+    Initrd = 11,
 }
 
 impl MemoryKind {
@@ -243,6 +257,7 @@ impl MemoryKind {
             Self::Reserved => "reserved",
             Self::BadMemory => "bad memory",
             Self::BootInfo => "boot info",
+            Self::Initrd => "initrd",
         }
     }
 }

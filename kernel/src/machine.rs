@@ -33,6 +33,11 @@ pub struct Machine {
     pub kernel_size: u64,
     pub kernel_stack_top: u64,
     pub kernel_stack_size: u64,
+    /// The ring-3 program the bootloader read off the ESP, or an empty slice
+    /// when there was none. Direct-map, and it stays valid because the region
+    /// it lives in has its own `MemoryKind` that `reclaim` does not touch.
+    pub initrd: &'static [u8],
+
     /// Physical, not direct-map: the one field the handoff carries that way,
     /// and phase 5 has to remember it when it goes looking for the RSDP.
     pub rsdp_addr: u64,
@@ -64,6 +69,16 @@ impl Machine {
             kernel_size: boot_info.kernel_size,
             kernel_stack_top: boot_info.kernel_stack_top,
             kernel_stack_size: boot_info.kernel_stack_size,
+            initrd: if boot_info.initrd_len == 0 {
+                &[]
+            } else {
+                unsafe {
+                    core::slice::from_raw_parts(
+                        boot_info.initrd_ptr as *const u8,
+                        boot_info.initrd_len as usize,
+                    )
+                }
+            },
             rsdp_addr: boot_info.rsdp_addr,
             uefi_system_table: boot_info.uefi_system_table,
             serial_present,
