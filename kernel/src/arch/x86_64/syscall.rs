@@ -46,6 +46,7 @@ use super::trap::{TrapFrame, trap_return};
 /// here, and nothing dispatches on it.
 pub const SYSCALL_VECTOR: u64 = 0x80;
 
+pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
 pub const SYS_YIELD: u64 = 3;
 pub const SYS_UPTIME: u64 = 4;
@@ -54,6 +55,19 @@ pub const SYS_REPORT: u64 = 5;
 /// Returned for a number nothing implements. `-1` as a `u64`, which is what a
 /// C-shaped userspace expects to test for.
 pub const ENOSYS: u64 = u64::MAX;
+/// Returned for a pointer the kernel would not or could not read.
+///
+/// One code for both mechanisms, deliberately. A pointer in the kernel's half
+/// and a pointer that is merely unmapped are the same answer as far as ring 3
+/// is concerned, and telling them apart would be telling it something about the
+/// kernel's layout it has no business knowing. The kernel counts them
+/// separately for itself; see [`crate::uaccess`].
+pub const EFAULT: u64 = u64::MAX - 1;
+
+/// Most a single `write` will move. Not a limit on what a program can print --
+/// it can call again -- but a bound on how long one syscall holds the console
+/// and on the kernel stack the copy sits in.
+const WRITE_MAX: usize = 256;
 
 /// `STAR[47:32]`: `syscall` loads `cs` from this and `ss` from this plus 8.
 const SYSCALL_BASE: u16 = gdt::KERNEL_CODE;
@@ -232,6 +246,7 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
     }
 
     frame.rax = match frame.rax {
+        SYS_WRITE => write(frame.rdi, frame.rsi),
         SYS_EXIT => sched::exit(),
         SYS_YIELD => {
             sched::yield_now();
@@ -244,6 +259,35 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
         }
         _ => ENOSYS,
     };
+}
+
+/// Print `len` bytes from the user address `ptr`. Returns how many were printed.
+///
+/// Copied into the kernel before any of it is looked at, rather than printed
+/// straight from the user pointer. Not for speed -- it is strictly more work --
+/// but because the console holds a lock and formats as it goes, and a fault
+/// part-way through that leaves the lock held and the framebuffer half-written.
+/// The copy is the only part allowed to fault, and it does so with nothing held.
+///
+/// Non-printable bytes become `.`. `str::from_utf8` would be the alternative and
+/// it rejects the whole buffer for one bad byte, which turns a program's typo
+/// into silence.
+fn write(ptr: u64, len: u64) -> u64 {
+    let len = (len as usize).min(WRITE_MAX);
+    let mut buffer = [0u8; WRITE_MAX];
+
+    let Some(copied) = crate::uaccess::copy_from_user(&mut buffer[..len], ptr) else {
+        return EFAULT;
+    };
+    if copied == 0 && len != 0 {
+        return EFAULT;
+    }
+
+    for &byte in &buffer[..copied] {
+        let printable = matches!(byte, b'\n' | b'\t' | 0x20..=0x7e);
+        crate::print!("{}", if printable { byte as char } else { '.' });
+    }
+    copied as u64
 }
 
 /// A number ring 3 wanted the kernel to see.

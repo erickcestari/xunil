@@ -37,6 +37,7 @@ mod selftest;
 mod sync;
 mod task;
 mod time;
+mod uaccess;
 
 use xnuil_boot_info::BootInfo;
 

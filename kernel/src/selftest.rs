@@ -31,6 +31,7 @@ use crate::report;
 use crate::sched;
 use crate::task;
 use crate::time;
+use crate::uaccess;
 use crate::{print, println};
 
 static PASSED: AtomicU32 = AtomicU32::new(0);
@@ -432,6 +433,71 @@ fn test_process_space_shares_the_kernel_half() -> bool {
     // frame-accounting tests would notice if it were not.
     memory::free(process.root());
     shares && empty
+}
+
+/// The arithmetic half of user-pointer checking, tested as arithmetic.
+///
+/// No program involved, because none is needed: these are the failures that
+/// happen before anything is dereferenced, and the worst of them does not fault
+/// -- it works. A length near `u64::MAX` added to a legitimate user pointer
+/// wraps to a small end address, and a wrapped compare reports the range as
+/// comfortably inside the user half while the copy walks through the kernel.
+fn test_user_pointer_arithmetic() -> bool {
+    let top = uaccess::USER_TOP;
+    let cases: [(u64, u64, bool); 8] = [
+        // Ordinary, and the empty case, which is not an error.
+        (0x40_0000, 16, true),
+        (0x40_0000, 0, true),
+        // The boundary, from both sides. A range that ends exactly at the top
+        // is legal: its last byte is the one below.
+        (top - 1, 1, true),
+        (top, 0, true),
+        (top - 1, 2, false),
+        // Squarely in the kernel's half.
+        (0xffff_ffff_8000_0000, 8, false),
+        (crate::layout::HEAP_BASE.as_u64(), 8, false),
+        // The one that does not fault when it is wrong.
+        (0x40_0000, u64::MAX, false),
+    ];
+
+    cases.iter().all(|&(ptr, len, expected)| {
+        let got = uaccess::validate(ptr, len);
+        if got != expected {
+            println!("       validate({ptr:#x}, {len:#x}) = {got}, wanted {expected}");
+        }
+        got == expected
+    })
+}
+
+/// Reading an unmapped but legitimate user address returns short, not a fault.
+///
+/// The only case the exception table is strictly required for, and the reason
+/// it exists: validation cannot answer this one. `0x40_0000` is where a program
+/// is loaded, and in the kernel's own tree it is mapped by nothing -- so this
+/// runs the real recovery path against the real address, from ring 0, where a
+/// failure is a register dump rather than a hang.
+fn test_reading_an_unmapped_user_address_recovers() -> bool {
+    let before = uaccess::FAULTED.load(Ordering::Relaxed);
+    let mut buffer = [0xabu8; 32];
+
+    let copied = uaccess::copy_from_user(&mut buffer, 0x40_0000);
+
+    // `Some(0)`: inside the user half, so not refused, and nothing readable
+    // there, so nothing copied. The buffer must be untouched -- a partial copy
+    // that wrote before faulting would show here.
+    copied == Some(0)
+        && buffer.iter().all(|&byte| byte == 0xab)
+        && uaccess::FAULTED.load(Ordering::Relaxed) == before + 1
+}
+
+/// Both refusal mechanisms fired for real, from ring 3.
+///
+/// The counters rather than the return value, because ring 3 gets one error
+/// code for both -- telling them apart in the ABI would be telling a program
+/// something about the kernel's layout. Separating them here is what makes
+/// "both mechanisms work" checkable instead of "at least one does".
+fn test_both_pointer_mechanisms_fired() -> bool {
+    uaccess::REFUSED.load(Ordering::Relaxed) >= 1 && uaccess::FAULTED.load(Ordering::Relaxed) >= 1
 }
 
 /// Give the ring-3 program time to finish its scripted sequence.
@@ -1928,6 +1994,18 @@ pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
     record(
         "user: a faulting program is killed and the kernel is not",
         test_a_faulting_program_is_killed_and_the_kernel_is_not(),
+    );
+    record(
+        "user pointer: the arithmetic",
+        test_user_pointer_arithmetic(),
+    );
+    record(
+        "user pointer: an unmapped user address returns short rather than faulting",
+        test_reading_an_unmapped_user_address_recovers(),
+    );
+    record(
+        "user pointer: both refusal mechanisms fired",
+        test_both_pointer_mechanisms_fired(),
     );
 
     record(

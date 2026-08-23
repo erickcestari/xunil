@@ -293,6 +293,11 @@ pub fn tasks() {
         syscall::SYSCALLS_WITH_INTERRUPTS.load(Ordering::Relaxed),
         trap::KILLED.load(Ordering::Relaxed),
     );
+    println!(
+        "  user pointers {} refused by range, {} faulted while reading",
+        crate::uaccess::REFUSED.load(Ordering::Relaxed),
+        crate::uaccess::FAULTED.load(Ordering::Relaxed),
+    );
 }
 
 fn report_tables() {
