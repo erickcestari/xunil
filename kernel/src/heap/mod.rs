@@ -9,11 +9,11 @@
 //! Growing on demand would make the order `HEAP -> KERNEL_SPACE -> ALLOCATOR`,
 //! three deep, and phase 5 points interrupts straight at it.
 
-mod bump;
+mod free_list;
 
 use core::alloc::{GlobalAlloc, Layout};
 
-use bump::Bump;
+use free_list::FreeList;
 
 use crate::layout;
 use crate::memory::table::{Caching, Flags};
@@ -22,10 +22,10 @@ use crate::sync::SpinLock;
 
 /// The `GlobalAlloc` shim. All it does is hold the lock; the policy is in the
 /// allocator behind it.
-pub struct Heap(SpinLock<Bump>);
+pub struct Heap(SpinLock<FreeList>);
 
 #[global_allocator]
-static KERNEL_HEAP: Heap = Heap(SpinLock::new(Bump::new()));
+static KERNEL_HEAP: Heap = Heap(SpinLock::new(FreeList::new()));
 
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -33,7 +33,7 @@ unsafe impl GlobalAlloc for Heap {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        self.0.lock().dealloc(ptr, layout);
+        unsafe { self.0.lock().dealloc(ptr, layout) };
     }
 }
 
