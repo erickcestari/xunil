@@ -62,10 +62,19 @@ extern "sysv64" fn kmain(boot_info: &'static BootInfo) -> ! {
     println!("paging");
     unsafe { memory::paging::init(boot_info) };
 
+    // Only now: until cr3 moved, the bootloader's page tables were both in this
+    // memory and in use.
+    let reclaimed = memory::reclaim(boot_info);
+
     // The test build wants this context too -- a failing fault test is much
     // easier to read next to cr3 and the memory totals -- just without the
     // forty-line region dump.
-    report::boot(boot_info, serial_present, !cfg!(feature = "selftest"));
+    report::boot(
+        boot_info,
+        serial_present,
+        reclaimed,
+        !cfg!(feature = "selftest"),
+    );
 
     #[cfg(feature = "selftest")]
     selftest::run(boot_info);

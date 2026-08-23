@@ -22,6 +22,10 @@ const LOW_MEMORY_LIMIT: u64 = 1024 * 1024;
 
 const BITS_PER_WORD: usize = u64::BITS as usize;
 
+fn is_usable(region: &&MemoryRegion) -> bool {
+    region.kind == MemoryKind::Usable
+}
+
 pub struct BitmapAllocator {
     bitmap: &'static mut [u64],
     /// Frames the bitmap describes, counting from physical zero.
@@ -49,10 +53,6 @@ impl Stats {
     pub const fn free_bytes(&self) -> u64 {
         self.free as u64 * Frame::SIZE
     }
-}
-
-fn is_usable(region: &&MemoryRegion) -> bool {
-    region.kind == MemoryKind::Usable
 }
 
 impl BitmapAllocator {
@@ -100,21 +100,49 @@ impl BitmapAllocator {
             bitmap_frames: (bytes / Frame::SIZE) as usize,
         };
 
-        for region in regions.iter().filter(is_usable) {
-            // Inward: a frame that is only partly usable is not usable.
-            let first = PhysAddr::new(region.start).align_up(Frame::SIZE);
-            let last = PhysAddr::new(region.end).align_down(Frame::SIZE);
-            allocator.release(first, last);
-        }
-
-        // These overlap what the loop above just released, so they come after.
-        allocator.reserve(PhysAddr::ZERO, PhysAddr::new(LOW_MEMORY_LIMIT));
-        allocator.reserve(
-            bitmap_start.start(),
-            PhysAddr::new(bitmap_start.start().as_u64() + bytes),
-        );
+        allocator.release_all(regions, MemoryKind::Usable);
+        allocator.reserve_permanent();
 
         Some(allocator)
+    }
+
+    /// Hand every frame of every `kind` region to the allocator.
+    ///
+    /// Rounds inward: a frame that is only partly covered is not covered.
+    fn release_all(&mut self, regions: &[MemoryRegion], kind: MemoryKind) {
+        for region in regions.iter().filter(|region| region.kind == kind) {
+            let first = PhysAddr::new(region.start).align_up(Frame::SIZE);
+            let last = PhysAddr::new(region.end).align_down(Frame::SIZE);
+            self.release(first, last);
+        }
+    }
+
+    /// Take back the ranges that are never allocatable no matter what a region
+    /// list says.
+    ///
+    /// Always runs *after* a release, because both of these overlap memory a
+    /// release will have just handed out: low memory sits inside a usable
+    /// region, and a `Bootloader` region can dip below 1 MiB too.
+    fn reserve_permanent(&mut self) {
+        self.reserve(PhysAddr::ZERO, PhysAddr::new(LOW_MEMORY_LIMIT));
+        let bitmap_end = self.bitmap_start.start().as_u64() + self.bitmap_frames as u64 * Frame::SIZE;
+        self.reserve(self.bitmap_start.start(), PhysAddr::new(bitmap_end));
+    }
+
+    /// Give the allocator memory that was in use during boot and is not any
+    /// more. Returns the frames actually recovered.
+    ///
+    /// That number is worth printing rather than discarding: the bitmap only
+    /// covers up to the highest *usable* byte, so a region running past it is
+    /// silently clamped, and the shortfall between what the map claims and what
+    /// came back is the only place that shows.
+    pub fn reclaim(&mut self, regions: &[MemoryRegion], kind: MemoryKind) -> usize {
+        let before = self.free;
+        self.release_all(regions, kind);
+        self.reserve_permanent();
+        // Measured across the whole operation, so anything `reserve_permanent`
+        // takes straight back is not counted as recovered.
+        self.free - before
     }
 
     fn word_and_bit(index: usize) -> (usize, u64) {

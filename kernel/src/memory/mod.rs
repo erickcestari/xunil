@@ -12,7 +12,7 @@ pub mod frame;
 pub mod paging;
 pub mod table;
 
-use xnuil_boot_info::BootInfo;
+use xnuil_boot_info::{BootInfo, MemoryKind};
 
 pub use addr::{Frame, Page, VirtAddr};
 pub use frame::Stats;
@@ -77,6 +77,41 @@ pub fn stats() -> Stats {
 /// Where the bitmap placed itself, as `(start, byte length)`.
 pub fn bitmap_location() -> (Frame, u64) {
     with(|allocator| allocator.bitmap_location())
+}
+
+/// Give back the memory the boot process was using and is not any more.
+///
+/// Returns the frames recovered. Safe to call only once the kernel is off the
+/// bootloader's page tables, and freeing the tables `cr3` still points at is
+/// not a bug that reports itself -- so it is checked twice rather than trusted.
+/// Calling this before `paging::init` cannot get past `kernel_root`, and
+/// calling it after something else moved `cr3` cannot get past the assert.
+///
+/// `MemoryKind::BootInfo` is deliberately *not* in this list. It holds the
+/// `BootInfo` and the region array that this very function is iterating, and
+/// releasing a frame does not zero it -- so the loop would survive, and the
+/// corruption would arrive later from an unrelated `alloc`. Those frames come
+/// back in phase 4, once there is a heap to copy the map into.
+pub fn reclaim(boot_info: &BootInfo) -> usize {
+    assert_eq!(
+        kernel_root(),
+        Frame::containing(addr::PhysAddr::new(crate::arch::x86_64::cpu::read_cr3())),
+        "reclaim before the kernel owns cr3",
+    );
+
+    let regions = unsafe { boot_info.regions() };
+    let recovered = with(|allocator| {
+        allocator.reclaim(regions, MemoryKind::Bootloader)
+            + allocator.reclaim(regions, MemoryKind::PageTables)
+    });
+
+    // The tables we are standing on came out of the allocator and must not have
+    // been in either range.
+    assert!(
+        !is_free(kernel_root()),
+        "the reclaim freed the kernel's own pml4",
+    );
+    recovered
 }
 
 /// Hand the finished address space over to the module, once it is live.

@@ -19,12 +19,14 @@ use crate::println;
 ///
 /// `verbose` controls only the per-region memory map dump, which is forty lines
 /// that the test build does not want but the totals below it still are.
-pub fn boot(boot_info: &BootInfo, serial_present: bool, verbose: bool) {
+/// `reclaimed` is what `memory::reclaim` recovered, which the totals above it
+/// cannot show: the region list still calls that memory `bootloader`.
+pub fn boot(boot_info: &BootInfo, serial_present: bool, reclaimed: usize, verbose: bool) {
     banner(serial_present);
     report_cpu();
     report_handoff(boot_info);
     report_memory(boot_info, verbose);
-    report_frames();
+    report_frames(reclaimed);
     report_paging(boot_info);
     report_tables();
 }
@@ -245,7 +247,7 @@ fn report_memory(boot_info: &BootInfo, verbose: bool) {
 /// `free` lands a little under the `usable` total above: the difference is low
 /// memory and the bitmap's own frames, and being able to check that subtraction
 /// by eye is the point of printing both.
-fn report_frames() {
+fn report_frames(reclaimed: usize) {
     let stats = memory::stats();
     let (bitmap, bitmap_bytes) = memory::bitmap_location();
 
@@ -266,6 +268,12 @@ fn report_frames() {
         human_size(stats.total_bytes()),
         human_size(stats.free_bytes()),
     );
+    console::set_color(Color::CYAN);
+    println!(
+        "  reclaimed     {:>9} from the bootloader and its page tables",
+        human_size(reclaimed as u64 * Frame::SIZE),
+    );
+    console::set_color(Color::WHITE);
 
     // Take a frame and give it back, the same way `report_tables` takes an
     // `int3` on purpose: a boot that prints these numbers should also have
