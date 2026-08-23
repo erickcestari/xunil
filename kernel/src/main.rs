@@ -23,6 +23,7 @@ mod arch;
 mod backtrace;
 mod console;
 mod drivers;
+mod fault;
 mod heap;
 mod layout;
 mod machine;

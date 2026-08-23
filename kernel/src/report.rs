@@ -69,6 +69,7 @@ fn report_paging(machine: &Machine) {
         yes_no(memory::table::nx_available()),
         yes_no(memory::table::pat_available()),
     );
+    println!("  recovery      {} sites", crate::fault::sites());
 
     for section in layout::sections() {
         describe(section.name, section.start);

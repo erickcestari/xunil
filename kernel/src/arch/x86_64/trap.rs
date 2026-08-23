@@ -23,6 +23,7 @@ use super::cpu;
 pub const NMI: usize = 2;
 pub const BREAKPOINT: usize = 3;
 pub const DOUBLE_FAULT: usize = 8;
+pub const STACK_SEGMENT: usize = 12;
 pub const GENERAL_PROTECTION: usize = 13;
 pub const PAGE_FAULT: usize = 14;
 
@@ -202,10 +203,18 @@ pub static STUBS: [unsafe extern "C" fn(); 256] = stubs![
 
 /// Called by `isr_common` with the frame that is live on the stack.
 extern "C" fn dispatch(frame: &mut TrapFrame) {
-    // Fault recovery, consulted before anything prints. Phase 7 generalises this
-    // into a real exception table for copies to and from user pointers.
+    // Fault recovery, consulted before anything prints -- because an expected
+    // fault is not an error, and reporting it would be the bug.
+    //
+    // Unconditional, unlike the one-shot interception it replaces. `selftest`
+    // armed a global before the faulting instruction and disarmed it after;
+    // that works for a test harness and cannot work for `copy_from_user`, which
+    // has no "before" to arm in -- the whole point is that any instruction in
+    // the copy may fault, on any call, forever.
     #[cfg(feature = "selftest")]
-    if crate::selftest::intercept(frame) {
+    crate::selftest::observe(frame);
+
+    if crate::fault::recover(frame) {
         return;
     }
 

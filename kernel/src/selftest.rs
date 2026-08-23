@@ -37,8 +37,6 @@ static FAILED: AtomicU32 = AtomicU32::new(0);
 /// Vector the next fault is expected to have, plus one. Zero means "not armed",
 /// which keeps the whole thing to a single atomic.
 static EXPECTED_VECTOR: AtomicU64 = AtomicU64::new(0);
-/// Where to resume once that fault has been seen.
-static RESUME_RIP: AtomicU64 = AtomicU64::new(0);
 /// Set when the expected fault actually arrived.
 static FAULT_SEEN: AtomicU64 = AtomicU64::new(0);
 /// The address `cr2` held, for the page-fault case.
@@ -48,26 +46,25 @@ static FAULT_ERROR: AtomicU64 = AtomicU64::new(0);
 
 static EXPECT_DOUBLE_FAULT: AtomicBool = AtomicBool::new(false);
 
-/// Consulted by `trap::dispatch` before it reports anything.
+/// Consulted by `trap::dispatch` before `fault::recover` redirects anything.
 ///
-/// Returning `true` means the fault was expected and `frame.rip` has been
-/// rewritten, so `iretq` continues after the faulting instruction instead of
-/// retrying it forever. This is a one-shot version of what Linux's exception
-/// tables do for accesses to user pointers, and phase 7 will need the general
-/// form of it.
-pub fn intercept(frame: &mut trap::TrapFrame) -> bool {
+/// Records what the fault was; does not act on it. Redirecting `rip` used to be
+/// this function's job too, through a resume address stashed in a global by a
+/// `lea` in the same `asm!` block as the faulting instruction. The exception
+/// table does that part now, at assembly time, and the split is worth having:
+/// the two halves were never the same question. *Where do we continue* is a
+/// property of the code, fixed when it is compiled. *Was this the fault we asked
+/// for* is a property of this run.
+pub fn observe(frame: &trap::TrapFrame) {
     let expected = EXPECTED_VECTOR.load(Ordering::Relaxed);
     if expected == 0 || expected - 1 != frame.vector {
-        return false;
+        return;
     }
 
     FAULT_SEEN.store(frame.vector + 1, Ordering::Relaxed);
     FAULT_ERROR.store(frame.error_code, Ordering::Relaxed);
     FAULT_ADDRESS.store(crate::arch::x86_64::cpu::read_cr2(), Ordering::Relaxed);
-
     EXPECTED_VECTOR.store(0, Ordering::Relaxed);
-    frame.rip = RESUME_RIP.load(Ordering::Relaxed);
-    true
 }
 
 /// Called from the `#DF` handler before it reports. Never returns if the
@@ -120,22 +117,34 @@ fn finish() -> ! {
     })
 }
 
-/// Run one faulting instruction sequence and resume immediately after it.
+/// Run a block that should fault, and report whether it did.
 ///
-/// A macro rather than a function because the resume address has to be computed
-/// by a `lea` in the *same* `asm!` block as the faulting instruction: a local
-/// label is only in scope within the block that defines it.
+/// A macro rather than a function because the resume point has to be a label the
+/// assembler can name, and a local label is only in scope within the `asm!`
+/// block that defines it. That constraint used to force the resume address
+/// through a global at run time; `.pushsection` satisfies it directly instead,
+/// emitting the table entry from inside the block at assembly time.
+///
+/// The entry covers exactly these instructions, so a fault anywhere inside
+/// continues at the one after -- rather than retrying forever, which is what an
+/// unhandled fault at a `mov` does.
 macro_rules! expect_fault {
     ($vector:expr, [$($instruction:literal),+ $(,)?] $(, $($operand:tt)*)?) => {{
         $crate::selftest::arm($vector);
         unsafe {
             core::arch::asm!(
-                "lea {resume}, [rip + 2f]",
-                "mov qword ptr [{slot}], {resume}",
+                "7:",
                 $($instruction,)+
-                "2:",
-                resume = out(reg) _,
-                slot = in(reg) $crate::selftest::resume_slot(),
+                "8:",
+                // Emit into `.exception_table` and put `.text` back. "a" is the
+                // allocatable flag: without it the linker treats the section as
+                // debug info and drops it from the image.
+                ".pushsection .exception_table, \"a\"",
+                ".balign 8",
+                ".quad 7b",
+                ".quad 8b",
+                ".quad 8b",
+                ".popsection",
                 $($($operand)*)?
             );
         }
@@ -149,11 +158,6 @@ pub fn arm(vector: u64) {
     FAULT_ERROR.store(0, Ordering::Relaxed);
     FAULT_ADDRESS.store(0, Ordering::Relaxed);
     EXPECTED_VECTOR.store(vector + 1, Ordering::Relaxed);
-}
-
-#[doc(hidden)]
-pub fn resume_slot() -> *mut u64 {
-    RESUME_RIP.as_ptr()
 }
 
 /// Returns whether the armed fault actually happened.

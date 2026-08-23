@@ -42,6 +42,23 @@ SECTIONS
         *(.rodata .rodata.*)
     } :rodata
 
+    /* (start, end, resume) triples, emitted by .pushsection out of the asm!
+     * blocks that touch memory the kernel does not trust.
+     *
+     * Inside the rodata PT_LOAD, not after it. layout::sections() brackets that
+     * segment with __rodata_start and __rodata_end, and phase 3 maps exactly
+     * that range -- so a table placed outside is a hole in the image mapping,
+     * and `paging: no page of the image is both writable and executable` is
+     * what would say so, some distance from the cause.
+     *
+     * KEEP because nothing references these bytes by symbol; without it the
+     * linker is entitled to drop the whole section. */
+    .exception_table : ALIGN(8) {
+        __ex_table_start = .;
+        KEEP(*(.exception_table))
+        __ex_table_end = .;
+    } :rodata
+
     . = ALIGN(4K);
     __rodata_end = .;
 
