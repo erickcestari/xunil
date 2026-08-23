@@ -13,6 +13,21 @@ kernel_target := "x86_64-unknown-none"
 boot_target   := "x86_64-unknown-uefi"
 kernel_elf    := "target/" + kernel_target + "/release/xnuil"
 boot_efi      := "target/" + boot_target + "/release/xnuil-boot.efi"
+init_elf      := "target/" + kernel_target + "/release/xnuil-init"
+
+# The ring-3 program is built for the same target as the kernel, which is the
+# problem: `.cargo/config.toml` puts `-Tkernel/linker.ld` on everything built
+# for it, so an ordinary `cargo build` links a user program into the kernel's
+# higher half and succeeds. Cargo takes exactly one source of extra flags,
+# first match wins, and RUSTFLAGS outranks `target.<triple>.rustflags` -- so
+# this replaces the list rather than adding to it, and has to re-state anything
+# still wanted. `relocation-model=static` is the one that bites if forgotten:
+# without it the program links as ET_DYN and the loader rejects it, correctly
+# and confusingly.
+user_rustflags := "-C relocation-model=static" \
+    + " -C force-frame-pointers=yes" \
+    + " -C link-arg=-Tuser/linker.ld" \
+    + " -C link-arg=-znoexecstack"
 
 # The ESP is handed to QEMU as a directory. Its vvfat driver presents it to the
 # firmware as a FAT volume, which is why no mkfs.fat is needed to iterate.
@@ -53,13 +68,19 @@ boot:
 kernel:
     cargo build -p xnuil --release
 
-build: boot kernel
+# Build the ring-3 program. See `user_rustflags` for why this is not just
+# `cargo build -p xnuil-init`.
+user:
+    RUSTFLAGS="{{user_rustflags}}" cargo build -p xnuil-init --release --target {{kernel_target}}
+
+build: boot kernel user
 
 # Stage the EFI system partition and a writable copy of the OVMF variable store.
 esp: build
     mkdir -p build/esp/EFI/BOOT build/esp/xnuil
     cp {{boot_efi}}   build/esp/EFI/BOOT/BOOTX64.EFI
     cp {{kernel_elf}} build/esp/xnuil/kernel.elf
+    cp {{init_elf}}   build/esp/xnuil/init.elf
     test -f build/OVMF_VARS.fd || cp {{ovmf_vars}} build/OVMF_VARS.fd
 
 # Boot under software emulation. Slower than KVM, but `-d` tracing works here.
@@ -84,13 +105,14 @@ debug mem="512M": esp
 # odd exit statuses: (code << 1) | 1, so 0x10 becomes 33.
 #
 # Run the kernel self-tests headless and exit with a real status.
-test mem="512M": boot
+test mem="512M": boot user
     #!/usr/bin/env bash
     set -uo pipefail
     cargo build -p xnuil --release --features selftest
     mkdir -p build/esp/EFI/BOOT build/esp/xnuil
     cp {{boot_efi}}   build/esp/EFI/BOOT/BOOTX64.EFI
     cp {{kernel_elf}} build/esp/xnuil/kernel.elf
+    cp {{init_elf}}   build/esp/xnuil/init.elf
     test -f build/OVMF_VARS.fd || cp {{ovmf_vars}} build/OVMF_VARS.fd
     # stdin is /dev/null on purpose. `timeout` runs its child in a NEW process
     # group, so from an interactive shell qemu ends up in a background group;
@@ -111,13 +133,14 @@ test mem="512M": boot
 # `just test` with a broken fallback is exactly what the fallback exists to
 # prevent, and it is the path a machine in the field takes when the APIC is the
 # thing that is wrong.
-test-pit mem="512M": boot
+test-pit mem="512M": boot user
     #!/usr/bin/env bash
     set -uo pipefail
     cargo build -p xnuil --release --features selftest
     mkdir -p build/esp/EFI/BOOT build/esp/xnuil
     cp {{boot_efi}}   build/esp/EFI/BOOT/BOOTX64.EFI
     cp {{kernel_elf}} build/esp/xnuil/kernel.elf
+    cp {{init_elf}}   build/esp/xnuil/init.elf
     test -f build/OVMF_VARS.fd || cp {{ovmf_vars}} build/OVMF_VARS.fd
     timeout 120 {{qemu_pit}} -m {{mem}} < /dev/null
     status=$?
@@ -144,6 +167,8 @@ gdb:
 info: build
     @echo '--- kernel ---'
     readelf -hlW {{kernel_elf}} | grep -E 'Type:|Entry point|LOAD'
+    @echo '--- init ---'
+    readelf -hlW {{init_elf}} | grep -E 'Type:|Entry point|LOAD'
     @echo '--- bootloader ---'
     objdump -f {{boot_efi}}
     @echo '--- dependencies ---'
@@ -155,6 +180,7 @@ fmt:
 lint:
     cargo clippy --release -p xnuil -- -D warnings
     cargo clippy --release -p xnuil-elf -- -D warnings
+    RUSTFLAGS="{{user_rustflags}}" cargo clippy --release -p xnuil-init --target {{kernel_target}} -- -D warnings
     cargo clippy --release -p xnuil-boot --target {{boot_target}} -- -D warnings
 
 # A real FAT-formatted disk image, for booting physical hardware.
@@ -169,6 +195,7 @@ img: esp
     mmd  -i build/xnuil.img ::/EFI ::/EFI/BOOT ::/xnuil
     mcopy -i build/xnuil.img build/esp/EFI/BOOT/BOOTX64.EFI ::/EFI/BOOT/
     mcopy -i build/xnuil.img build/esp/xnuil/kernel.elf     ::/xnuil/
+    mcopy -i build/xnuil.img build/esp/xnuil/init.elf       ::/xnuil/
     @echo 'wrote build/xnuil.img'
 
 clean:

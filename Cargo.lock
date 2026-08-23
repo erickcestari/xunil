@@ -24,3 +24,7 @@ version = "0.1.0"
 [[package]]
 name = "xnuil-elf"
 version = "0.1.0"
+
+[[package]]
+name = "xnuil-init"
+version = "0.1.0"

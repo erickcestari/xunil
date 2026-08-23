@@ -1,11 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["boot", "boot_info", "elf", "kernel"]
+members = ["boot", "boot_info", "elf", "kernel", "user"]
 # `boot` is built for x86_64-unknown-uefi and `kernel` for x86_64-unknown-none,
 # but .cargo/config.toml can only name one default target. Leaving the
 # bootloader out of the default set stops a bare `cargo build` from linking it
 # with the kernel's ELF linker script and calling the result a success. The
 # justfile builds it explicitly with the right target.
+#
+# `user` is out for a sharper version of the same reason. It *is* an
+# x86_64-unknown-none binary, so a bare `cargo build` would link it with
+# `-Tkernel/linker.ld` and place a ring-3 program at 0xffff_ffff_8000_0000 --
+# and succeed. The justfile builds it with a RUSTFLAGS that replaces the lot.
 default-members = ["boot_info", "elf", "kernel"]
 
 [workspace.package]
