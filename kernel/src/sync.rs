@@ -1,15 +1,30 @@
 //! Shared-state primitives, built on nothing but `core`.
 //!
-//! [`SpinLock`] is deliberately minimal and deliberately not reentrant. Phase 5 introduces
-//! interrupts, at which point taking one of these in a handler while the same
-//! lock is held by the interrupted code deadlocks. The fix then is an
-//! interrupt-disabling guard; until interrupts exist there is nothing to guard
-//! against, and pretending otherwise would be cargo cult.
+//! [`SpinLock`] is deliberately minimal and deliberately not reentrant: taking
+//! one in a handler while the interrupted code already holds it deadlocks, and
+//! there is nothing a lock can do about that from the inside.
+//!
+//! [`IrqSpinLock`] is what can be done about it from the outside. It clears
+//! `IF` for as long as it is held, so the interrupted code and the handler can
+//! never both be inside — not because the handler waits, but because the
+//! handler cannot arrive.
+//!
+//! # The rule
+//!
+//! **A lock a handler can take must be interrupt-safe, and a handler must not
+//! be able to take one that is not.** Both halves are load-bearing. Today
+//! `CONSOLE` is the only lock on the first side of that line, because
+//! `trap::dispatch` prints; `ALLOCATOR`, `KERNEL_SPACE` and the heap are on the
+//! second, because no handler allocates or maps. Phase 6 and phase 8 move
+//! things across it, and each move is a decision rather than an accident.
 
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
+use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::arch::x86_64::cpu;
 
 pub struct SpinLock<T> {
     locked: AtomicBool,
@@ -84,6 +99,102 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
+/// A [`SpinLock`] that also holds interrupts off.
+///
+/// The guard restores whatever `IF` was rather than setting it, which matters
+/// the moment two of these nest: an unconditional `sti` at the inner release
+/// would turn interrupts back on in the middle of the outer critical section,
+/// and the bug that produces is a deadlock that only happens under load.
+pub struct IrqSpinLock<T> {
+    inner: SpinLock<T>,
+}
+
+impl<T> IrqSpinLock<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            inner: SpinLock::new(value),
+        }
+    }
+
+    pub fn lock(&self) -> IrqSpinLockGuard<'_, T> {
+        // Read the flag before clearing it, and clear it before contending for
+        // the lock. Spinning with interrupts still on would let the handler
+        // that is going to want this lock arrive while we are waiting for it.
+        let reenable = cpu::interrupts_enabled();
+        cpu::disable_interrupts();
+        IrqSpinLockGuard {
+            guard: ManuallyDrop::new(self.inner.lock()),
+            reenable,
+        }
+    }
+
+    pub fn try_lock(&self) -> Option<IrqSpinLockGuard<'_, T>> {
+        let reenable = cpu::interrupts_enabled();
+        cpu::disable_interrupts();
+        match self.inner.try_lock() {
+            Some(guard) => Some(IrqSpinLockGuard {
+                guard: ManuallyDrop::new(guard),
+                reenable,
+            }),
+            None => {
+                // Put the flag back: this call is not taking the lock, so it has
+                // no business holding interrupts off after it returns.
+                if reenable {
+                    unsafe { cpu::enable_interrupts() };
+                }
+                None
+            }
+        }
+    }
+
+    /// Break the lock open regardless of who holds it.
+    ///
+    /// Leaves `IF` alone, because the holder whose guard is being invalidated is
+    /// the only one who knows what it was, and this is called from paths that
+    /// are on their way to halting anyway.
+    ///
+    /// # Safety
+    /// As [`SpinLock::force_unlock`].
+    pub unsafe fn force_unlock(&self) {
+        unsafe { self.inner.force_unlock() };
+    }
+}
+
+pub struct IrqSpinLockGuard<'a, T> {
+    guard: ManuallyDrop<SpinLockGuard<'a, T>>,
+    /// What `IF` was before this guard cleared it -- not "should interrupts be
+    /// on afterwards", which is a different and wrong question.
+    reenable: bool,
+}
+
+impl<T> Deref for IrqSpinLockGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for IrqSpinLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for IrqSpinLockGuard<'_, T> {
+    fn drop(&mut self) {
+        // Release, *then* restore. The other order opens a window where
+        // interrupts are live and this still holds the lock -- which is exactly
+        // the deadlock the type exists to prevent, reintroduced at the last
+        // instruction. `ManuallyDrop` is here to make that order sayable at all:
+        // `Drop::drop` runs before a struct's fields are dropped, so an ordinary
+        // field would be released after this body, not during it.
+        unsafe { ManuallyDrop::drop(&mut self.guard) };
+        if self.reenable {
+            unsafe { cpu::enable_interrupts() };
+        }
     }
 }
 

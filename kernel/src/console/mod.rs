@@ -15,7 +15,7 @@ use core::fmt::{self, Write};
 use xnuil_boot_info::FramebufferInfo;
 
 use crate::drivers::serial::SerialPort;
-use crate::sync::SpinLock;
+use crate::sync::IrqSpinLock;
 use framebuffer::{Color, Framebuffer};
 
 pub struct Console {
@@ -62,7 +62,14 @@ impl Write for Console {
     }
 }
 
-pub static CONSOLE: SpinLock<Console> = SpinLock::new(Console::new());
+/// Interrupt-safe, and it is the only lock in the kernel that has to be.
+///
+/// `trap::dispatch` prints -- for a stray vector, and for every fault -- so a
+/// handler can reach this lock. With a plain `SpinLock` that means an interrupt
+/// arriving while any code holds the console spins forever against itself. With
+/// this one the question does not arise: while the console is held, `IF` is
+/// clear, so the handler cannot arrive at all.
+pub static CONSOLE: IrqSpinLock<Console> = IrqSpinLock::new(Console::new());
 
 /// Bring up the serial port. Call before anything that might print.
 pub fn init_serial() -> bool {

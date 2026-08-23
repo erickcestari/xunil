@@ -11,8 +11,34 @@ pub fn halt_forever() -> ! {
     }
 }
 
+/// Bit 9 of `RFLAGS`: whether maskable interrupts are accepted.
+pub const RFLAGS_IF: u64 = 1 << 9;
+
+/// Clear `IF`.
+///
+/// Deliberately without `options(nomem)`, unlike most of this file. `cli` is the
+/// opening of a critical section, and telling the compiler it touches no memory
+/// lets it move loads and stores across the boundary the instruction exists to
+/// draw. Nor `preserves_flags`: modifying `IF` is the entire point.
 pub fn disable_interrupts() {
-    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    unsafe { core::arch::asm!("cli", options(nostack)) };
+}
+
+/// Set `IF`.
+///
+/// Written in phase 1 and deleted in the same phase for having no safe caller.
+/// Four phases later there is one.
+///
+/// # Safety
+/// Only sound once there is an IDT with every vector filled and an interrupt
+/// controller whose state the kernel chose. Enabling before either means a
+/// device delivers something at a vector nothing is ready for.
+pub unsafe fn enable_interrupts() {
+    unsafe { core::arch::asm!("sti", options(nostack)) };
+}
+
+pub fn interrupts_enabled() -> bool {
+    read_rflags() & RFLAGS_IF != 0
 }
 
 macro_rules! read_control_register {
