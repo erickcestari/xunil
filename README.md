@@ -10,13 +10,14 @@ either binary links against.
 $ just run-kvm
 ```
 
-## What exists today (phase 5)
+## What exists today (phase 6)
 
 A UEFI application boots, loads the kernel off the ESP, and enters a higher-half
 kernel that then takes over completely: its own descriptor tables, its own frame
-allocator, its own page tables, its own heap, and its own interrupt controller.
-By the time it halts, nothing the bootloader built is still in use — not even
-the handoff struct — interrupts are on, and a clock is running:
+allocator, its own page tables, its own heap, its own interrupt controller, and
+its own scheduler. Nothing the bootloader built is still in use — not even the
+handoff struct — interrupts are on, a clock is running, and when it finishes
+booting it does not halt. It idles:
 
 ```
 xnuil bootloader (serial loopback ok)
@@ -88,7 +89,14 @@ descriptor tables
   idt 256 vectors; int3 taken and returned (0 -> 1)
   round trip    slept 20.00007ms for a requested 20ms, 20 ticks
 
-phase 5 complete: halting.
+tasks
+  current       TaskId(0)
+  tasks         2 total, 2 runnable
+    TaskId(0)  boot     Running
+    TaskId(1)  idle     Runnable
+  round trip    2 switches across one yield, 642 cycles
+
+phase 6 complete: task 0 is leaving, the scheduler has it.
 ```
 
 Everything goes to COM1 *and* to a framebuffer text console. That table is read
@@ -123,7 +131,7 @@ backtrace:
 |---|---|---|
 | `boot_info/` | The `#[repr(C)]` handoff ABI. Compiled into both binaries, so it cannot drift. | any |
 | `boot/` | UEFI application: our own protocol bindings, ELF loader, page-table builder. | `x86_64-unknown-uefi` |
-| `kernel/` | The kernel: descriptor tables, trap entry, frame allocator, page tables, heap, ACPI, local APIC, clock, console, serial, spinlock. | `x86_64-unknown-none` |
+| `kernel/` | The kernel: descriptor tables, trap entry, frame allocator, page tables, heap, ACPI, local APIC, clock, tasks and a scheduler, console, serial, spinlock. | `x86_64-unknown-none` |
 
 The bootloader's `src/uefi/` is the interesting part: `EFI_BOOT_SERVICES`,
 `EFI_SYSTEM_TABLE`, GOP and the file protocols, declared field by field with
@@ -197,7 +205,9 @@ kmain (kernel/)
    |-- parse the ACPI tables into Vecs     <- the MADT: cpus, io apics, overrides
    |-- bring up the local APIC, calibrate its timer and the TSC against the PIT
    |-- report everything measured          <- before the sti, so it survives one
-   `-- sti                                 <- and the self-tests run live
+   |-- sti                                 <- and the self-tests run live
+   |-- adopt the boot context as task 0, spawn idle
+   `-- task 0 exits; the scheduler has it from here
 ```
 
 Three details in there are load-bearing and easy to get wrong:
@@ -211,6 +221,10 @@ Three details in there are load-bearing and easy to get wrong:
   kernel drops the identity map, and a low pointer faults the moment it does.
   Everything handed across — the region array, the framebuffer — is
   `phys + 0xffff800000000000`.
+- **A preempted task's interrupt frame lives on its own stack.** That is why
+  each task gets one, and why `switch_to` only saves six registers: everything
+  else is already on the stack it is leaving, waiting for an `iretq` that has
+  not happened yet.
 - **Switching `cr3` is checked before it is done.** Every range the kernel
   cannot survive losing is translated through the old tables and the new ones
   and required to agree. A missing mapping is otherwise a triple fault on the
@@ -245,9 +259,9 @@ directory through QEMU's `vvfat` driver instead.
 
 ## Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md). Next up: tasks and context switching —
-a `Task` with its own kernel stack, `switch_to` in naked assembly, cooperative
-first and then preemption driven by the timer that now exists.
+See [docs/ROADMAP.md](docs/ROADMAP.md). Next up: userspace and syscalls — ring-3
+mappings, `SYSCALL`/`SYSRET`, a per-CPU block reached through `swapgs`, and an
+ELF loader reusing the one the bootloader already has.
 
 ## Third-party content
 

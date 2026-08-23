@@ -183,11 +183,20 @@ $ just test
   [ ok ] timer: uptime is monotonic
   [ ok ] timer: sleep waits at least as long as asked
   [ ok ] interrupts: nothing stray arrived
+  [ ok ] sched: a spawned task runs
+  [ ok ] sched: a new task starts interruptible
+  [ ok ] sched: yielding alternates
+  [ ok ] sched: preemption happens without yielding
+  [ ok ] sched: tasks have separate stacks
+  [ ok ] sched: task stacks sit above guard pages
+  [ ok ] sched: callee-saved registers survive a switch
+  [ ok ] sched: a lock holder is not preempted
+  [ ok ] sched: exited tasks are not scheduled
   [ ok ] console: the back buffer matches the screen
   [ .. ] #DF: stack overflow lands on IST1
   [ ok ] #DF: stack overflow lands on IST1
 
-  41 passed, 0 failed
+  50 passed, 0 failed
   PASS
 $ echo $?
 0
@@ -302,6 +311,41 @@ repeating because the bug is so easy to write. Delete the `invlpg` from
 Everything up to the last step passes. The entry really was cleared, and
 `translate` really does say the page is gone — the stale TLB entry is simply
 still answering. Only touching the address catches it.
+
+## Testing a scheduler
+
+The trap is a case that passes because nothing switched. Every phase 6 case is
+built around an observable that requires the switch to have happened:
+`sched: yielding alternates` checks the log *alternates* rather than merely
+fills, because a `yield_now` that does nothing still fills it with one id
+repeated; `sched: preemption happens without yielding` has neither side yield,
+so if preemption is broken nobody makes progress and only the deadline saves the
+run.
+
+Every wait is bounded by `rdtsc` and never by ticks. If the timer is the broken
+thing then ticks stop too, and a tick-based deadline hangs instead of failing --
+which the harness can only report as "the kernel never reported".
+
+Removing the `sched::preempt()` arm from `trap::dispatch` turns exactly
+`sched: preemption happens without yielding` red and leaves every cooperative
+case green. That is the line between a cooperative scheduler and a preemptive
+one, and it should be visible in the results rather than inferred.
+
+## When injecting a bug finds a different one
+
+Phase 6's `sched: a new task starts interruptible` exists to catch a task
+entered with `IF` clear -- which is never preempted, while every cooperative
+case stays green. Checking that it could fail meant building tasks with `IF`
+clear on purpose, and the suite hung instead of failing.
+
+The cause was not the injected bug. The idle task watched the tick advance and
+called `hlt` with interrupts disabled, which is not a wait but a stop, and
+nothing could wake it. Idle now checks both conditions, and the same injection
+names the case in half a minute.
+
+Worth remembering as a habit rather than an anecdote: an injected fault that
+produces the *wrong* failure has found a second bug, and the second one is
+usually the more interesting.
 
 Phase 5's cases were checked the same way. An unconditional `sti` in the
 `IrqSpinLock` guard turns `sync: an irq lock restores the flag it found` red on

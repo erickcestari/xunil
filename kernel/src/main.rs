@@ -6,8 +6,9 @@
 //! reboot; phase 2 the physical frames; phase 3 the page tables themselves; and
 //! phase 4 a heap, at which point nothing the bootloader built is still in use
 //! -- not even the handoff struct -- and all of it is back on the pile. Phase 5
-//! sets `IF` and gives the kernel a clock. A scheduler and userspace land on
-//! top of that.
+//! sets `IF` and gives the kernel a clock; phase 6 gives it more than one thing
+//! to run, so it idles rather than halting when it is done booting. Userspace
+//! lands on top of that.
 
 #![no_std]
 #![no_main]

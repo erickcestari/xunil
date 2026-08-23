@@ -304,15 +304,106 @@ the FADT lives there and phase 8 wants its `IAPC_BOOT_ARCH` bit to know whether
 there is an 8042 at all, so freeing it would delete the answer. x2APIC is
 detected and declined rather than used.
 
-## Phase 6 — tasks and context switching
+## Phase 6 — tasks and context switching ✅
 
-`Task` with its own kernel stack, `switch_to` in `naked_asm!` saving the
-callee-saved set and swapping `rsp`. Cooperative first, then preemption driven
-by the timer IRQ.
+Tasks with their own kernel stacks, `switch_to` in `naked_asm!` saving the six
+callee-saved registers and swapping `rsp`, cooperative `yield_now`, and
+preemption from the timer. An idle task halts when nothing else can run, `sleep`
+yields instead of spinning, and the kernel no longer halts when it finishes
+booting — task 0 exits and the machine idles.
 
-> Preemptive switching happens on the interrupt frame, not the C ABI frame —
-> which phase 1 already built: `trap::TrapFrame` is the complete register set
-> and `dispatch` can rewrite any of it, `rip` included.
+A yield round trip measures 642 cycles under KVM and about 47,000 under TCG.
+
+> **The interrupt frame preserves itself, and that is the whole trick.** The
+> roadmap said preemptive switching happens on the interrupt frame rather than
+> the C ABI frame, and the mechanism is quieter than it sounds: `isr_common`
+> already left the frame on the preempted task's *own* stack, and that task's
+> own `iretq` restores it whenever it is resumed. `switch_to` never touches it.
+> What this actually requires is that every task has its own stack and the timer
+> runs on it — true, because `idt::ist_for` gives an interrupt stack to `#DF`
+> and NMI and to nothing else.
+>
+> **There is no floating-point state to save.** `x86_64-unknown-none` is
+> `+soft-float` with every SSE and AVX feature disabled, so `switch_to` really
+> is six registers and there is no `fxsave` area per task. Worth checking rather
+> than assuming: it stops being true the moment anything turns SSE on, and the
+> bug then looks like arithmetic going wrong in an unrelated task.
+>
+> **A new task is started by returning from an interrupt it never took.** The
+> alternative — a trampoline ending in `sti` — works and says less. A task
+> entered by a `ret` inherits `IF` from the switch, which is always off, so the
+> `sti` is load-bearing in a way nothing checks; lose it and one task runs while
+> the others look like they were never spawned, with every cooperative test
+> still green. An `rflags` literal in a hand-built frame states `IF` set, `DF`
+> clear, `NT` clear and `IOPL` zero in one instruction — and `NT` set would make
+> `iretq` attempt a task switch and `#GP`. `iretq` pops `rsp` even without a
+> privilege change, so the bootstrap frame is reclaimed the moment it is used,
+> and phase 7's first entry into ring 3 is the same builder with two selectors
+> changed.
+>
+> **Switching to yourself is not a no-op.** `switch_to` reads its `load`
+> argument before it writes through `save`, so a self-switch restores a
+> continuation that has already been consumed. The first time, `rsp` is still
+> zero and it is a loud fault on an unusable stack; every time after it is a
+> plausible stale frame and it is silent. The picker returns nothing rather than
+> the current task.
+>
+> **The run-queue guard is dropped before the switch, by the task that took
+> it.** Holding it across would be wrong twice: the lock would be held while a
+> different task ran, so the next `schedule` would spin on it with `IF` clear
+> forever; and two tasks would hold a live `&mut` to the same queue. What makes
+> the window safe is `IF` being clear, not the lock — on one CPU those are the
+> same statement, and the difference between them is the whole of SMP. `IF` is
+> cleared *before* the lock is taken so the guard's own `reenable` is false, and
+> what restores it is a local, because it is a fact about one thread of control
+> and there are several now.
+>
+> **`Vec<Task>` moves its elements.** A `*mut u64` into a task's saved stack
+> pointer survives a `spawn` only if the `Task` does not, so the queue holds
+> boxes. Clippy objects; clippy is wrong here and the allow says why.
+>
+> **Acknowledge the tick, then preempt.** `switch_to` does not return for a
+> whole scheduling round, so an end-of-interrupt placed after it never happens:
+> the in-service bit stays set, the processor priority stays raised, and no
+> further timer interrupt is delivered. Preemption would work exactly once, with
+> `uptime` still advancing while `ticks` stood still — which is the symptom
+> phase 5 built two clocks to make visible.
+>
+> **Every lock is interrupt-safe now**, not just the console's. Preemption
+> widens what a handler can reach: the timer does not take the heap lock, but it
+> switches to a task that does. The invariant is one line — a lock held means
+> `IF` clear means the holder cannot be preempted means no lock is ever held
+> across a switch. Converting the other four changed nothing measurable, because
+> `heap::init` maps 4096 pages and `enable_back_buffer` memsets three megabytes
+> under a lock but both run before the first `sti` and find `IF` already clear.
+> What survives is a rule about the next such caller.
+>
+> **Task stacks are 64 KiB, matching the boot stack rather than the 16 KiB IST
+> stacks**, and the difference in reasoning is the point. An IST stack holds a
+> register dump taken on a stack already known to be bad. A task stack has to
+> hold everything the task does *and* survive taking a page fault and reporting
+> it — fifteen lines through the console, a backtrace, possibly a scroll.
+>
+> **The backtrace's table was sized for the stacks that exist at boot and
+> silently no-ops when full.** With tasks the answer is not a bigger table: a
+> backtrace only ever walks the stack it is standing on, so one moving range in
+> two atomics replaces the entry the boot stack used to occupy. The fault report
+> also names the task now, by arithmetic on the faulting `rsp` rather than by
+> asking the scheduler — whose lock the faulting code might be the one holding.
+>
+> **`hlt` with `IF` clear is not a wait, it is a stop.** Found by injecting the
+> bug the "a new task starts interruptible" case exists to catch: the idle task
+> saw the tick advance, halted with interrupts disabled, and the suite died at
+> the harness timeout instead of naming anything. Idle now checks both that the
+> tick has moved and that interrupts are on. Phase 5's warning about `hlt`
+> turning a named failure into a timeout applies most sharply in the phase that
+> introduces the bugs.
+
+Wants: a task cannot free the stack it is standing on, and there is no
+`unmap_pages` anyway, so task stacks leak — 64 KiB apiece, capped by the arena
+at 64 tasks. Reaping wants a task that is not the one exiting, which wants the
+blocked/wake machinery phase 8 brings. `MAX_TASKS` is a limit on how many can be
+named by arithmetic in a fault dump, not on how many can exist.
 
 ## Phase 7 — userspace and syscalls
 
