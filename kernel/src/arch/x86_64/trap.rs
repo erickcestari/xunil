@@ -13,7 +13,7 @@
 //! interrupt without rewriting any of this.
 
 use core::arch::naked_asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::backtrace;
 use crate::println;
@@ -28,6 +28,11 @@ pub const PAGE_FAULT: usize = 14;
 
 /// Number of `#BP` exceptions handled. The self-test reads this to prove a gate
 /// was actually taken rather than the instruction being skipped somehow.
+/// Set for as long as a fault is being reported, so a fault raised by the
+/// reporter itself is recognisable as one. Never cleared: every path through
+/// `report` ends in `halt`.
+static REPORTING: AtomicBool = AtomicBool::new(false);
+
 pub static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 
 /// The vectors on which the CPU pushes an error code.
@@ -261,7 +266,22 @@ pub fn name(vector: u64) -> &'static str {
 /// The error code is decoded rather than printed raw, because its bits are the
 /// whole diagnosis: "write to a non-present page" and "read from a
 /// present-but-protected page" are different bugs behind the same address.
+///
+/// Two things happen before a word is printed, both of them about the console
+/// rather than the fault. It is taken by force, because whatever faulted may
+/// have been holding it -- a fault inside a console write leaves it locked, and
+/// then the reporter spins on it forever. And if this is a fault raised *while*
+/// reporting a fault, the framebuffer is switched off: on this kernel that
+/// means its mapping is what broke, and printing to it again is a recursion
+/// that ends in a triple fault with nothing on the wire at all.
+///
+/// Neither mattered before this phase. The framebuffer is a mapping like any
+/// other now, and a mapping is a thing that can go missing.
 pub fn report(frame: &TrapFrame) {
+    crate::console::seize();
+    if REPORTING.swap(true, Ordering::Relaxed) {
+        crate::console::disable_framebuffer();
+    }
     println!();
     println!("=============== EXCEPTION ===============");
     println!(

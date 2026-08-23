@@ -106,10 +106,41 @@ pub fn _print(args: fmt::Arguments<'_>) {
 /// hangs without ever saying why. Everything here happens under one acquisition
 /// so the colour change and the message cannot be separated.
 #[doc(hidden)]
-pub fn _print_panic(args: fmt::Arguments<'_>) {
+/// Take the console away from whoever is holding it.
+///
+/// For the fault and panic paths, and only for them. Those run *after*
+/// something has already gone wrong, and the thing that went wrong may well
+/// have been holding this lock: a page fault inside `Framebuffer::write_str`
+/// leaves it held, and the reporter's first `println!` then spins on it
+/// forever. That produces no output at all -- no message, no backtrace, no
+/// reset in the QEMU log -- which is strictly the worst outcome available. The
+/// machine is going to halt either way, so a stolen lock beats silence.
+///
+/// Safe to call when the lock is free; it stays free.
+pub fn seize() {
+    // A successful `try_lock` drops its guard immediately, which unlocks.
     if CONSOLE.try_lock().is_none() {
         unsafe { CONSOLE.force_unlock() };
     }
+}
+
+/// Stop writing to the framebuffer, for good.
+///
+/// For the fault path, when it discovers it faulted *while reporting a fault*.
+/// On this kernel that almost always means the framebuffer mapping is the thing
+/// that broke, and continuing to write to it is an infinite recursion that ends
+/// in a triple fault and no output at all. Serial is port I/O: it cannot page
+/// fault, so it is what survives.
+///
+/// Deliberately one-way. Anything able to turn this back on would be able to
+/// turn it on during the fault it was invented for.
+pub fn disable_framebuffer() {
+    seize();
+    CONSOLE.lock().framebuffer = None;
+}
+
+pub fn _print_panic(args: fmt::Arguments<'_>) {
+    seize();
     let mut console = CONSOLE.lock();
     console.set_color(Color::RED);
     let _ = console.write_fmt(args);
