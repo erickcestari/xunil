@@ -13,8 +13,11 @@ use xnuil_boot_info::BootInfo;
 
 use crate::arch::x86_64::{gdt, qemu, trap};
 use crate::console::{self, framebuffer::Color};
+use crate::layout;
 use crate::memory::addr::PhysAddr;
-use crate::memory::{self, Frame};
+use crate::memory::paging::AddressSpace;
+use crate::memory::table::Flags;
+use crate::memory::{self, Frame, Page, VirtAddr};
 use crate::println;
 
 static PASSED: AtomicU32 = AtomicU32::new(0);
@@ -369,6 +372,158 @@ fn test_reservations_hold(boot_info: &BootInfo) -> bool {
     ok
 }
 
+
+/// The address space, asked directly rather than assumed.
+///
+/// Every case below runs against whatever `cr3` currently holds, which is the
+/// point: they pass on the tables the bootloader built and must still pass on
+/// the ones the kernel builds. A mapping that silently changes meaning across
+/// the switch shows up here rather than three phases later.
+fn space() -> AddressSpace {
+    unsafe { AddressSpace::active() }
+}
+
+/// The image's permissions survived into the page tables.
+///
+/// This is the whole reason `kernel/linker.ld` has one `PT_LOAD` per permission
+/// class. Merge them and the linker still links, the kernel still boots, and
+/// this is what notices.
+fn test_sections_have_their_permissions() -> bool {
+    let space = space();
+    let mut ok = true;
+
+    for section in layout::sections() {
+        let Some(t) = space.translate(section.start) else {
+            println!("       {} at {:?} is not mapped", section.name, section.start);
+            ok = false;
+            continue;
+        };
+        let writable = t.flags.contains(Flags::WRITABLE);
+        let executable = t.flags.contains(Flags::EXECUTABLE);
+        if writable != section.writable || executable != section.executable {
+            println!(
+                "       {} is {:?}, wanted w={} x={}",
+                section.name, t.flags, section.writable, section.executable,
+            );
+            ok = false;
+        }
+    }
+
+    ok
+}
+
+/// No page of the image is both writable and executable.
+///
+/// Walks every page rather than sampling one per section, because the failure
+/// this guards against is a boundary that stopped being page aligned -- and
+/// that shows up in exactly one page, at the seam.
+fn test_image_is_w_xor_x() -> bool {
+    let space = space();
+    let (start, end) = layout::kernel();
+    let mut page = Page::containing(start);
+    let mut ok = true;
+
+    while page.start().as_u64() < end.as_u64() {
+        match space.translate(page.start()) {
+            Some(t) if t.flags.contains(Flags::WRITABLE) && t.flags.contains(Flags::EXECUTABLE) => {
+                println!("       {page:?} is {:?}", t.flags);
+                ok = false;
+            }
+            Some(_) => {}
+            None => {
+                println!("       {page:?} is inside the image but not mapped");
+                ok = false;
+            }
+        }
+        page = page.offset(1);
+    }
+
+    ok
+}
+
+/// The image is one contiguous physical block, so the whole mapping is a single
+/// offset. `memory::paging` rebuilds it on exactly that assumption.
+fn test_image_translates_to_its_physical_base(boot_info: &BootInfo) -> bool {
+    let space = space();
+    let (start, end) = layout::kernel();
+
+    if end.as_u64() - start.as_u64() != boot_info.kernel_size {
+        println!(
+            "       linker says {:#x} bytes, the handoff says {:#x}",
+            end.as_u64() - start.as_u64(),
+            boot_info.kernel_size,
+        );
+        return false;
+    }
+
+    let mut page = Page::containing(start);
+    while page.start().as_u64() < end.as_u64() {
+        let offset = page.start().as_u64() - boot_info.kernel_virt_base;
+        let expected = boot_info.kernel_phys_base + offset;
+        match space.translate(page.start()) {
+            Some(t) if t.phys.as_u64() == expected => {}
+            other => {
+                println!("       {page:?} -> {other:?}, wanted {expected:#018x}");
+                return false;
+            }
+        }
+        page = page.offset(1);
+    }
+
+    true
+}
+
+/// The guard page below the kernel stack is unmapped, and the stack above it is
+/// not. Without the second half this passes on an address space where the stack
+/// itself went missing.
+fn test_stack_has_a_guard_page(boot_info: &BootInfo) -> bool {
+    let space = space();
+    let (low, _) = boot_info.kernel_stack_range();
+
+    let guard = VirtAddr::new(low - Page::SIZE);
+    if let Some(t) = space.translate(guard) {
+        println!("       the guard page at {guard:?} is mapped: {t:?}");
+        return false;
+    }
+
+    match space.translate(VirtAddr::new(low)) {
+        Some(t) if t.flags.contains(Flags::WRITABLE) => true,
+        other => {
+            println!("       the lowest stack page is {other:?}");
+            false
+        }
+    }
+}
+
+/// The direct map does what its name says, and is not executable.
+///
+/// `PhysAddr::as_mut_ptr` is this arithmetic without the page tables to check
+/// it against; the frame allocator has been trusting it since phase 2.
+fn test_direct_map_translates_to_itself(boot_info: &BootInfo) -> bool {
+    let space = space();
+    let (bitmap, _) = memory::bitmap_location();
+
+    // Physical zero, the bitmap, and the framebuffer: the low end, somewhere in
+    // the middle of RAM, and a long way past the top of it.
+    let mut samples = [0u64; 3];
+    samples[0] = 0;
+    samples[1] = bitmap.start().as_u64();
+    samples[2] = boot_info.framebuffer.address - boot_info.physical_memory_offset;
+
+    for phys in samples {
+        let virt = VirtAddr::new(boot_info.physical_memory_offset + phys);
+        match space.translate(virt) {
+            Some(t) if t.phys.as_u64() == phys && !t.flags.contains(Flags::EXECUTABLE) => {}
+            other => {
+                println!("       {virt:?} -> {other:?}, wanted {phys:#018x} non-executable");
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
 pub fn run(boot_info: &BootInfo) -> ! {
     println!();
     println!("kernel self-tests");
@@ -404,6 +559,27 @@ pub fn run(boot_info: &BootInfo) -> ! {
     record(
         "frames: nothing reserved is handed out",
         test_reservations_hold(boot_info),
+    );
+
+    record(
+        "paging: each section kept its permissions",
+        test_sections_have_their_permissions(),
+    );
+    record(
+        "paging: no page of the image is both writable and executable",
+        test_image_is_w_xor_x(),
+    );
+    record(
+        "paging: the image translates to its physical base",
+        test_image_translates_to_its_physical_base(boot_info),
+    );
+    record(
+        "paging: the stack sits above an unmapped guard page",
+        test_stack_has_a_guard_page(boot_info),
+    );
+    record(
+        "paging: the direct map translates to itself",
+        test_direct_map_translates_to_itself(boot_info),
     );
 
     // Terminal by nature: there is no returning from a stack overflow, so this
