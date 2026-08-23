@@ -152,8 +152,11 @@ pub fn disarm(vector: u64) -> bool {
     FAULT_SEEN.load(Ordering::Relaxed) == vector + 1
 }
 
-/// Canonical, in the lower half, and mapped by nothing: the bootloader only ever
-/// built higher-half and identity mappings, and the identity map stops at 4 GiB.
+/// Canonical, in the lower half, and mapped by nothing.
+///
+/// Since the kernel dropped the identity map, *no* lower-half address is mapped
+/// at all -- see `test_the_identity_map_is_gone`, which relies on that rather
+/// than on this address being special.
 const UNMAPPED: u64 = 0x0000_7fff_dead_0000;
 
 /// Bits 63:48 do not match bit 47, so the CPU rejects it before it ever reaches

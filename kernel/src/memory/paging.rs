@@ -580,19 +580,14 @@ fn build_kernel(boot_info: &BootInfo, live: &AddressSpace) -> Result<AddressSpac
     let span = direct_map_span(boot_info);
     let large = PageSize::Size2MiB.bytes();
 
-    // 1. The identity map, same as the bootloader's and for the same reason it
-    //    is not NX. Nothing in the kernel needs it; it is here so that this
-    //    commit changes exactly one thing -- which tables the CPU walks -- and
-    //    the next one changes the other.
-    unsafe {
-        space.map_large_range(
-            VirtAddr::new(0),
-            PhysAddr::ZERO,
-            span,
-            Flags::WRITABLE | Flags::EXECUTABLE,
-            Caching::WriteBack,
-        )?
-    };
+    // 1. No identity map. The bootloader needs one -- the instruction after its
+    //    `mov cr3` still runs from a low, firmware-chosen address -- but the
+    //    kernel has been executing entirely in the higher half since its first
+    //    instruction, and the pre-flight below is what proves it.
+    //
+    //    Its absence is also the last piece of W^X. The identity map was the
+    //    one mapping that was both writable and executable, and it covered
+    //    every byte of RAM, the kernel's own text included.
 
     // 2. The direct map. Write-back everywhere except the framebuffer, which is
     //    MMIO and gets the same uncached treatment the bootloader gave it.
