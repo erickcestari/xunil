@@ -409,6 +409,74 @@ fn space() -> AddressSpace {
     unsafe { AddressSpace::active() }
 }
 
+/// A tree that is built and dropped leaves the frame count where it found it.
+///
+/// The one number that cannot be argued with: take it before, do the thing,
+/// take it after. A leak shows up as a shortfall and a double free shows up as
+/// a panic in the allocator, so both directions are covered by one subtraction.
+///
+/// `xnuil-init` rather than a synthetic tree, because the interesting frames are
+/// the ones a real program has: several `PT_LOAD`s at a low address, a stack at
+/// the top of the lower half, and the page tables reaching two PML4 slots that
+/// are nowhere near each other.
+fn test_a_dropped_process_gives_its_frames_back(machine: &Machine) -> bool {
+    let Some(image) = initrd::find(machine.initrd, "xnuil-init") else {
+        println!("       no program to load");
+        return false;
+    };
+
+    let before = memory::stats().free;
+    let Ok(process) = crate::process::Process::load(image) else {
+        println!("       the program would not load");
+        return false;
+    };
+
+    let loaded = memory::stats().free;
+    if loaded >= before {
+        println!("       loading a program cost no frames at all");
+        return false;
+    }
+
+    drop(process);
+
+    let after = memory::stats().free;
+    if after != before {
+        println!("       {before} free before, {loaded} while loaded, {after} after");
+        return false;
+    }
+    true
+}
+
+/// Dropping a view of somebody else's tree frees nothing.
+///
+/// `active()` reads `cr3`, so this is the case where getting it wrong takes the
+/// kernel's own address space apart -- and it would not fault at the free. It
+/// would fault later, somewhere with no connection to this.
+fn test_dropping_a_borrowed_space_frees_nothing() -> bool {
+    let before = memory::stats().free;
+    {
+        let borrowed = space();
+        // Touch it, so the compiler cannot decide the whole thing is dead.
+        if borrowed.root() != memory::kernel_root() {
+            println!("       active() did not name the kernel's tree");
+            return false;
+        }
+    }
+    let after = memory::stats().free;
+    if after != before {
+        println!(
+            "       dropping a borrowed space moved the count by {}",
+            after as i64 - before as i64
+        );
+        return false;
+    }
+    // The count is the whole assertion, and it covers more than it looks like.
+    // Freeing one PML4 slot too far would have handed back the kernel's own
+    // PDPTs and everything under them, which is thousands of frames -- so
+    // "unchanged" rules that out as firmly as it rules out a single leak.
+    true
+}
+
 /// A process tree is empty below and the kernel's above.
 ///
 /// Both halves matter and they fail differently. A missing kernel half is a
@@ -433,11 +501,11 @@ fn test_process_space_shares_the_kernel_half() -> bool {
         .iter()
         .any(|&addr| process.reachable_from_ring3(VirtAddr::new(addr)));
 
-    // `for_process` allocates exactly one frame: `populate_kernel_half` gave
-    // the kernel every upper slot at boot, so the copy creates no tables of its
-    // own. Freeing the root is therefore the complete teardown, which the
-    // frame-accounting tests would notice if it were not.
-    memory::free(process.root());
+    // Dropped rather than freed by hand. `for_process` allocates exactly one
+    // frame -- `populate_kernel_half` gave the kernel every upper slot at boot,
+    // so the copy creates no tables of its own -- and until this phase the test
+    // undid that with a `memory::free` of the root. That is now a double free,
+    // because dropping the space does it.
     shares && empty
 }
 
@@ -2967,6 +3035,14 @@ pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
     record(
         "paging: unmapping frees the page tables",
         test_unmapping_frees_the_page_tables(),
+    );
+    record(
+        "paging: a dropped process gives its frames back",
+        test_a_dropped_process_gives_its_frames_back(machine),
+    );
+    record(
+        "paging: dropping a borrowed space frees nothing",
+        test_dropping_a_borrowed_space_frees_nothing(),
     );
     record(
         "paging: a process tree is empty below and the kernel's above",

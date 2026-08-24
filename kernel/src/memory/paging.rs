@@ -152,13 +152,104 @@ pub struct AddressSpace {
     /// what it allocated itself, so an adopted space reports zero -- and rises
     /// and falls as things are mapped and unmapped.
     tables: usize,
+    /// Whether dropping this frees the tree.
+    ///
+    /// The same type describes a tree this value built and a *view* of one
+    /// somebody else did, which was harmless while nothing was ever freed and
+    /// is the whole question now. `active()` reads `cr3`; dropping that must not
+    /// dismantle the address space the CPU is standing in.
+    ///
+    /// A flag rather than two types, because everything else about the two is
+    /// identical -- the pre-flight compares one against the other and
+    /// `translate` walks both with the same code, which was the argument for one
+    /// type in the first place.
+    owned: bool,
+}
+
+impl Drop for AddressSpace {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        unsafe { self.free_lower_half() };
+        super::free(self.root);
+    }
 }
 
 impl AddressSpace {
     /// An empty tree: one zeroed frame, nothing mapped.
     pub fn new() -> Result<Self, MapError> {
         let root = super::alloc().ok_or(MapError::OutOfMemory)?;
-        Ok(Self { root, tables: 1 })
+        Ok(Self {
+            root,
+            tables: 1,
+            owned: true,
+        })
+    }
+
+    /// Free everything below the kernel's half, and nothing above it.
+    ///
+    /// Not a loop over [`unmap`](Self::unmap), for two reasons. That one frees a
+    /// page table only when it empties and stops at the PDPT, so a tree taken
+    /// apart a page at a time still leaks one frame per 512 GiB region and its
+    /// PML4. And it asserts `tables > 0`, which is false for any space that did
+    /// not build what it is dismantling.
+    ///
+    /// **The loop bound is the safety property.** `for_process` copies PML4
+    /// slots 256..512 by *value*, so every process points at the kernel's own
+    /// 256 PDPTs and at everything under them -- the direct map, the heap, this
+    /// code. Walking one slot too far frees the kernel out from under every
+    /// task including the one doing the freeing, and it would not fault here.
+    /// It would fault later, elsewhere, in something with no connection to this.
+    ///
+    /// A 2 MiB leaf is skipped rather than freed. Nothing maps one in a process
+    /// tree today; if something ever does, its 512 frames came from one
+    /// allocation and handing back the first would be a lie about the other 511.
+    ///
+    /// # Safety
+    /// Nothing may be using this tree. In particular it must not be `cr3`.
+    unsafe fn free_lower_half(&mut self) {
+        assert!(
+            self.root != Frame::containing(PhysAddr::new(cpu::read_cr3())),
+            "freeing the address space the CPU is running on",
+        );
+
+        for slot in 0..crate::layout::KERNEL_PML4_START {
+            let pml4e = table(self.root).get(slot);
+            if !pml4e.is_present() {
+                continue;
+            }
+            let pdpt = pml4e.frame();
+
+            for pdpt_index in 0..ENTRIES {
+                let pdpte = table(pdpt).get(pdpt_index);
+                if !pdpte.is_present() || pdpte.is_huge(Level::Pdpt) {
+                    continue;
+                }
+                let pd = pdpte.frame();
+
+                for pd_index in 0..ENTRIES {
+                    let pde = table(pd).get(pd_index);
+                    if !pde.is_present() || pde.is_huge(Level::Pd) {
+                        continue;
+                    }
+                    let pt = pde.frame();
+
+                    for pt_index in 0..ENTRIES {
+                        let leaf = table(pt).get(pt_index);
+                        if leaf.is_present() {
+                            super::free(leaf.frame());
+                        }
+                    }
+                    super::free(pt);
+                }
+                super::free(pd);
+            }
+            super::free(pdpt);
+            // Cleared as it goes, so a second drop or a walk that somehow
+            // revisits this finds nothing rather than freeing it twice.
+            table(self.root).set(slot, Entry::EMPTY);
+        }
     }
 
     /// A tree for a process: empty below, the kernel's above.
@@ -316,7 +407,11 @@ impl AddressSpace {
     /// `root` must hold a well-formed PML4 that is still allocated.
     #[cfg(feature = "selftest")]
     pub unsafe fn at(root: Frame) -> Self {
-        Self { root, tables: 0 }
+        Self {
+            root,
+            tables: 0,
+            owned: false,
+        }
     }
 
     /// Adopt whatever `cr3` currently points at.
@@ -330,6 +425,7 @@ impl AddressSpace {
         Self {
             root: Frame::containing(PhysAddr::new(cpu::read_cr3())),
             tables: 0,
+            owned: false,
         }
     }
 
