@@ -393,10 +393,11 @@ impl AddressSpace {
 
     /// Describe an existing tree by the frame holding its PML4.
     ///
-    /// Behind the test feature because it has exactly one caller and no safe
-    /// one: reading a tree you do not own is only defensible when you know it
-    /// is still there, and the self-tests know because nothing has torn the
-    /// process down yet.
+    /// Borrowed, not owned: dropping the result frees nothing, which is the
+    /// whole reason `owned` exists. Reading a tree you did not build is only
+    /// defensible when you know it is still there, and the two callers do --
+    /// one names the kernel's own tree, which outlives everything, and the
+    /// other is a self-test holding a process that has not been reaped.
     ///
     /// For inspecting a tree the kernel is not running on and does not own --
     /// a process's, after the scheduler has taken the `Process` that held it.
@@ -405,7 +406,6 @@ impl AddressSpace {
     ///
     /// # Safety
     /// `root` must hold a well-formed PML4 that is still allocated.
-    #[cfg(feature = "selftest")]
     pub unsafe fn at(root: Frame) -> Self {
         Self {
             root,

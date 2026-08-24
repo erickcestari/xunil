@@ -222,5 +222,5 @@ pub unsafe fn prepare_user(top: u64, entry: u64, user_rsp: u64) -> u64 {
 extern "C" fn start(entry: extern "C" fn(u64), argument: u64) -> ! {
     entry(argument);
     // Falling off the end of a task is how it exits.
-    crate::sched::exit()
+    crate::sched::exit(crate::sched::ExitStatus::Code(0))
 }

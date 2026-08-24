@@ -182,6 +182,10 @@ fn run(machine: Machine) -> ! {
     // them apart means the mappings can be inspected from ring 0 -- by the
     // pre-flight, by the report, and by the tests -- where a wrong answer is
     // still printable.
+    // Before anything can ask for a program by name. A syscall has no
+    // `Machine`, so the initramfs is published where one can reach it.
+    unsafe { shell::publish_initrd(machine.initrd) };
+
     let init = load_init(machine);
     let placement = init.as_ref().map(process::Process::placement);
 
@@ -204,6 +208,11 @@ fn run(machine: Machine) -> ! {
         // So there is no "task zero is different" branch in the scheduler.
         unsafe { sched::init(machine.kernel_stack_range()) };
         sched::spawn("idle", sched::idle, 0).expect("could not spawn the idle task");
+        // Before anything can exit. A reaper spawned late would find work
+        // already waiting, which is fine -- but a reaper never spawned at all
+        // looks exactly like one that is working, right up until the machine
+        // runs out of frames.
+        sched::spawn("reaper", sched::reaper, 0).expect("could not spawn the reaper");
 
         // Only when something is going to feed it. A decoder task with no
         // keyboard blocks on the first call and never wakes, which is a task
@@ -233,6 +242,15 @@ fn run(machine: Machine) -> ! {
             placement.stack_top,
             placement.root.start().as_u64(),
         );
+        // What the tree answered when it was built. `preflight` already refused
+        // to run anything that got these wrong, so this is the boot saying which
+        // questions it asked rather than reporting a result in doubt.
+        println!(
+            "                reachable from ring 3: program {}, kernel {}, {} stray user bits",
+            report::yes_no(placement.reachable.program),
+            report::yes_no(!placement.reachable.kernel_hidden),
+            placement.reachable.strays,
+        );
     }
 
     #[cfg(feature = "selftest")]
@@ -260,7 +278,7 @@ fn run(machine: Machine) -> ! {
         // Not `halt_forever`. The machine now idles rather than stopping: the
         // idle task halts, the timer wakes it, and finding nothing to do it
         // halts again.
-        sched::exit()
+        sched::exit(sched::ExitStatus::Code(0))
     }
 }
 

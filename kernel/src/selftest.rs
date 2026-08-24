@@ -667,6 +667,7 @@ const fn scancode(character: char) -> Option<u8> {
         ' ' => 0x39,
         '\n' => 0x1c,
         '\x08' => 0x0e,
+        '-' => 0x0c,
         _ => return None,
     })
 }
@@ -691,6 +692,66 @@ fn type_line(line: &str) -> bool {
             println!("       a keystroke was never consumed");
             return false;
         }
+    }
+    true
+}
+
+/// Running a program twice costs what running it once did.
+///
+/// The claim the whole phase is for, and the frame count is the only way to make
+/// it. Before this, `ring3` was a one-way door and there was no `run` at all,
+/// because each program left its address space, its stack and its place in the
+/// arena behind -- so the second one leaked twice and the sixty-fifth ever
+/// panicked the kernel.
+///
+/// `xnuil-init` is the program because it ends by faulting on purpose, which
+/// exercises the harder path: reaping something the kernel killed rather than
+/// something that exited politely.
+fn test_running_a_program_twice() -> bool {
+    let before = memory::stats().free;
+    let slots = task::occupied_slots().count();
+
+    let first = shell::run_program_by_name("xnuil-init");
+    if first != Ok(xnuil_shell::Exit::Fault) {
+        println!("       the first run gave {first:?}, wanted a fault");
+        return false;
+    }
+
+    let between = memory::stats().free;
+    let second = shell::run_program_by_name("xnuil-init");
+    if second != first {
+        println!("       the second run gave {second:?} where the first gave {first:?}");
+        return false;
+    }
+
+    // The counts are taken after `run_program` returns, which is after the exit
+    // has been collected -- but the reaper is a separate task and may not have
+    // run yet. Give it turns rather than a sleep, so a reaper that never wakes
+    // fails on the deadline instead of hanging.
+    if !wait_for(|| memory::stats().free == before && task::occupied_slots().count() == slots) {
+        println!(
+            "       {before} free before, {between} after one, {} after two ({} slots, was {slots})",
+            memory::stats().free,
+            task::occupied_slots().count(),
+        );
+        return false;
+    }
+    true
+}
+
+/// A program that does not exist is refused, and does not cost anything.
+fn test_running_a_program_that_is_not_there() -> bool {
+    let before = memory::stats().free;
+    match shell::run_program_by_name("nonesuch") {
+        Err(_) => {}
+        other => {
+            println!("       running a missing program gave {other:?}");
+            return false;
+        }
+    }
+    if memory::stats().free != before {
+        println!("       a refused run cost frames");
+        return false;
     }
     true
 }
@@ -732,6 +793,18 @@ fn test_typing_a_command(machine: &Machine) -> bool {
     }
     if !wait_for(|| shell::COMMANDS.load(Ordering::Relaxed) > before) {
         println!("       the line was typed but no command ran");
+        return false;
+    }
+
+    // A program, typed at the prompt and run to completion. Everything above
+    // reaches `run` by calling it; this is the only case that gets there the way
+    // a person does.
+    let reaped = sched::REAPED.load(Ordering::Relaxed);
+    if !type_line("run xnuil-init\n") {
+        return false;
+    }
+    if !wait_for(|| sched::REAPED.load(Ordering::Relaxed) > reaped) {
+        println!("       `run` never started or never finished");
         return false;
     }
 
@@ -1468,25 +1541,33 @@ fn test_user_pages_are_reachable_and_kernel_pages_are_not(init: Option<Placement
     let Some(init) = init else {
         return false;
     };
-    let process = unsafe { init.space() };
 
-    let user_reaches = [init.entry, init.stack_top - 8]
-        .iter()
-        .all(|&addr| process.reachable_from_ring3(VirtAddr::new(addr)));
+    let mut ok = true;
 
-    let kernel_hides = [
-        0,
-        layout::HEAP_BASE.as_u64(),
-        layout::kernel().0.as_u64(),
-        layout::TASK_STACKS.as_u64(),
-        xnuil_boot_info::PHYSICAL_MEMORY_OFFSET,
-    ]
-    .iter()
-    .all(|&addr| !process.reachable_from_ring3(VirtAddr::new(addr)));
+    // The process half is what the loader recorded when it built the tree.
+    // Phase 10 made a live walk impossible here: the reaper frees the tree when
+    // the program exits, and this case runs after `wait_for_user` has confirmed
+    // it did. What is asserted is what was true when it was built, which is the
+    // only sound version of the question once trees stop being permanent.
+    if !init.reachable.program {
+        println!("       the program was not reachable from ring 3 when it was loaded");
+        ok = false;
+    }
+    if !init.reachable.kernel_hidden {
+        println!("       the kernel was reachable from ring 3 when it was loaded");
+        ok = false;
+    }
+    if init.reachable.strays != 0 {
+        println!(
+            "       {} kernel-half intermediates carried USER",
+            init.reachable.strays
+        );
+        ok = false;
+    }
 
-    // And the kernel's own tree grants ring 3 nothing anywhere, which is a
-    // different question from the one above: that asked about the process's
-    // copy, this asks about the original every process copies from.
+    // The kernel's own tree is still here, so this half is a live walk. It is a
+    // different question from the one above: that asked about a process's copy,
+    // this asks about the original every process copies from.
     let kernel = space();
     let kernel_tree_is_clean = [
         layout::HEAP_BASE.as_u64(),
@@ -1496,17 +1577,13 @@ fn test_user_pages_are_reachable_and_kernel_pages_are_not(init: Option<Placement
     .iter()
     .all(|&addr| !kernel.reachable_from_ring3(VirtAddr::new(addr)));
 
-    // And no *intermediate* in the kernel's half carries `USER` either, which
-    // the three checks above cannot see: they ask what the CPU computes, and
-    // the CPU ANDs the leaf in, so a kernel leaf without `USER` hides any
-    // number of stray bits above it. Those bits are what turns a single
-    // mislabelled leaf into a hole rather than a harmless mistake.
     let strays = kernel.user_intermediates_in_kernel_half();
     if strays != 0 {
         println!("       {strays} kernel-half intermediates carry USER");
+        ok = false;
     }
 
-    user_reaches && kernel_hides && kernel_tree_is_clean && strays == 0
+    ok && kernel_tree_is_clean
 }
 
 /// The image's permissions survived into the page tables.
@@ -2691,18 +2768,83 @@ fn test_tasks_have_separate_stacks(machine: &Machine) -> bool {
 /// Both halves, for the reason `paging: the stack sits above an unmapped guard
 /// page` gives: the translate alone would pass on an address space where the
 /// stack itself had gone missing.
+/// A slot names whoever holds it now, and an id never names two tasks.
+///
+/// The two halves of separating identity from placement, and they fail in
+/// opposite directions. A slot that still names a reaped task sends a fault dump
+/// to the wrong place. An id that gets reused makes a dump, a backtrace and a
+/// `ps` disagree about which task they are describing, with nothing to tell the
+/// two apart.
+fn test_slots_and_ids() -> bool {
+    let mut ok = true;
+
+    // Every occupied slot answers, and answers with a task that exists.
+    for slot in task::occupied_slots() {
+        let (low, high) = task::stack_range(slot);
+        let Some(owner) = task::stack_owner(low) else {
+            println!("       slot {slot} is occupied but names nobody");
+            ok = false;
+            continue;
+        };
+        // The guard page belongs to the same task, which is the whole point of
+        // answering for it: a stack overflow dump names the task that overflowed.
+        if task::stack_owner(low - Page::SIZE) != Some(owner) {
+            println!("       slot {slot}'s guard page names a different task");
+            ok = false;
+        }
+        if task::stack_owner(high - 8) != Some(owner) {
+            println!("       slot {slot}'s top names a different task");
+            ok = false;
+        }
+
+        let mut exists = false;
+        sched::for_each(|id, _, _| {
+            if id == owner {
+                exists = true;
+            }
+        });
+        if !exists {
+            println!("       slot {slot} names {owner:?}, which is not a task");
+            ok = false;
+        }
+    }
+
+    // A free slot names nobody, rather than whoever had it last.
+    let free = (0..task::MAX_TASKS).find(|slot| !task::occupied_slots().any(|s| s == *slot));
+    if let Some(slot) = free {
+        let (low, _) = task::stack_range(slot);
+        if task::stack_owner(low).is_some() {
+            println!("       free slot {slot} still names a task");
+            ok = false;
+        }
+    }
+
+    // And two live tasks never share one.
+    let mut seen = [false; task::MAX_TASKS];
+    for slot in task::occupied_slots() {
+        if seen[slot] {
+            println!("       slot {slot} is held twice");
+            ok = false;
+        }
+        seen[slot] = true;
+    }
+    ok
+}
+
 fn test_task_stacks_have_guard_pages() -> bool {
-    let (total, _, _, _) = sched::census();
-    for id in 1..total as u64 {
-        let (low, _) = task::stack_range(task::TaskId(id));
+    // By slot rather than by id, which stopped being the same number this
+    // phase: ids are unique for the boot and slots are places in the arena.
+    // Only occupied slots have a stack to check, so ask which those are.
+    for slot in task::occupied_slots() {
+        let (low, _) = task::stack_range(slot);
         let guard = VirtAddr::new(low - Page::SIZE);
 
         if memory::translate(guard).is_some() {
-            println!("       task {id}'s guard at {guard:?} is mapped");
+            println!("       slot {slot}'s guard at {guard:?} is mapped");
             return false;
         }
         if memory::translate(VirtAddr::new(low)).is_none() {
-            println!("       task {id}'s stack at {low:#018x} is not mapped");
+            println!("       slot {slot}'s stack at {low:#018x} is not mapped");
             return false;
         }
     }
@@ -2827,9 +2969,13 @@ fn test_a_lock_holder_is_not_preempted() -> bool {
 /// this phase added a task that never exits, and it would have gone red for a
 /// reason that has nothing to do with what it is testing.
 fn test_exited_tasks_are_not_scheduled() -> bool {
-    let permanent = 2 + usize::from(ps2::route() != ps2::Route::None);
+    // Boot, idle and the reaper, plus the decoder when there is a keyboard.
+    let permanent = 3 + usize::from(ps2::route() != ps2::Route::None);
     let (_, alive_before, _, _) = sched::census();
-    if !wait_for(|| sched::census().1 <= permanent) {
+    // The *total*, not just the living. Before phase 10 an exited task stayed in
+    // the queue forever and only `alive` could fall; now the reaper removes it,
+    // so a total that does not come down means nothing was freed.
+    if !wait_for(|| sched::census().0 <= permanent) {
         let (total, alive, blocked, _) = sched::census();
         println!(
             "       {alive} of {total} still alive ({blocked} blocked), was {alive_before}, \
@@ -3167,6 +3313,10 @@ pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
         test_tasks_have_separate_stacks(machine),
     );
     record(
+        "sched: a slot names its holder and an id names one task",
+        test_slots_and_ids(),
+    );
+    record(
         "sched: task stacks sit above guard pages",
         test_task_stacks_have_guard_pages(),
     );
@@ -3188,6 +3338,14 @@ pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
         test_the_back_buffer_matches_the_screen(),
     );
 
+    record(
+        "shell: running a program twice",
+        test_running_a_program_twice(),
+    );
+    record(
+        "shell: running a program that is not there",
+        test_running_a_program_that_is_not_there(),
+    );
     record(
         "shell: typing a command runs it",
         test_typing_a_command(machine),

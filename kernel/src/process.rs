@@ -93,41 +93,33 @@ impl Process {
     /// all. A `USER` bit over the kernel's heap does not fault, does not
     /// corrupt, and does not print.
     fn preflight(&self) -> Result<(), LoadError> {
-        // We are standing on the kernel's tree, so this is the real one.
-        let kernel = unsafe { AddressSpace::active() };
+        // Standing on the kernel's own tree, so `kernel_root` is what to compare
+        // against. It used to be `AddressSpace::active()`, which read `cr3` and
+        // was the same thing only because every caller was a kernel task. A
+        // ring-3 shell asking the kernel to load a program made that quietly
+        // false: `cr3` is then the *caller's* tree, and this compared two
+        // process trees against each other and passed for the wrong reason.
+        let kernel = unsafe { AddressSpace::at(memory::kernel_root()) };
         if !self.space.kernel_half_matches(&kernel) {
             return Err(LoadError::Preflight("the kernel half did not copy"));
         }
 
-        for (label, addr) in [
-            ("the entry point", self.entry),
-            // The stack grows down from the top, so the top itself is one past
-            // the last mapped byte. Ask about the byte below it.
-            ("the stack", self.stack_top - 8),
-        ] {
-            if !self.space.reachable_from_ring3(VirtAddr::new(addr)) {
-                return Err(LoadError::Preflight(label));
-            }
+        // One walk, whose answers are also what `placement` hands out. Two
+        // walks would be two chances to disagree about what was checked.
+        let answers = self.reachability();
+        if !answers.program {
+            return Err(LoadError::Preflight(
+                "the program is not reachable from ring 3",
+            ));
         }
-
-        // Cheap enough to do on every boot -- one pass over the kernel's PML4
-        // and the tables under it -- and the only check here with no other
-        // symptom at all. Everything else in this function has a failure mode
-        // that eventually shows up as a fault.
-        let strays = self.space.user_intermediates_in_kernel_half();
-        if strays != 0 {
+        // The only check here with no other symptom at all. Everything else has
+        // a failure mode that eventually shows up as a fault; a stray `USER` bit
+        // over the kernel's half simply works, for ring 3.
+        if answers.strays != 0 {
             return Err(LoadError::Preflight("a kernel intermediate carries USER"));
         }
-
-        for (label, addr) in [
-            ("a null pointer", 0),
-            ("the kernel heap", layout::HEAP_BASE.as_u64()),
-            ("the kernel image", layout::kernel().0.as_u64()),
-            ("the direct map", xnuil_boot_info::PHYSICAL_MEMORY_OFFSET),
-        ] {
-            if self.space.reachable_from_ring3(VirtAddr::new(addr)) {
-                return Err(LoadError::Preflight(label));
-            }
+        if !answers.kernel_hidden {
+            return Err(LoadError::Preflight("the kernel is reachable from ring 3"));
         }
         Ok(())
     }
@@ -144,6 +136,29 @@ impl Process {
             root: self.space.root(),
             entry: self.entry,
             stack_top: self.stack_top,
+            reachable: self.reachability(),
+        }
+    }
+
+    /// Ask the tree the questions, and keep the answers.
+    ///
+    /// Shared with [`preflight`](Self::preflight), so what a boot refuses to run
+    /// and what a test asserts on are the same walk rather than two that agree
+    /// by coincidence.
+    fn reachability(&self) -> Reachability {
+        Reachability {
+            program: [self.entry, self.stack_top - 8]
+                .iter()
+                .all(|&addr| self.space.reachable_from_ring3(VirtAddr::new(addr))),
+            kernel_hidden: ![
+                0,
+                layout::HEAP_BASE.as_u64(),
+                layout::kernel().0.as_u64(),
+                xnuil_boot_info::PHYSICAL_MEMORY_OFFSET,
+            ]
+            .iter()
+            .any(|&addr| self.space.reachable_from_ring3(VirtAddr::new(addr))),
+            strays: self.space.user_intermediates_in_kernel_half(),
         }
     }
 
@@ -160,17 +175,34 @@ pub struct Placement {
     pub root: Frame,
     pub entry: u64,
     pub stack_top: u64,
+
+    /// What the tree answered when it was asked, at load time.
+    ///
+    /// Recorded rather than left to be re-walked, and that is a change phase 10
+    /// forced. This used to hand out an `AddressSpace` and let a caller walk the
+    /// live tables; the doc said "the process must not have been torn down" and
+    /// nothing enforced it, which was fine while nothing was ever torn down.
+    /// Now the reaper frees the tree the moment the program exits, and the one
+    /// caller -- a self-test asserting on what ring 3 could reach -- runs
+    /// *after* it has. That is a use-after-free with a snapshot as the only
+    /// sound answer.
+    ///
+    /// It is weaker than a live walk, and worth saying so: it asserts what was
+    /// true when the tree was built rather than what is true now. Nothing writes
+    /// to those tables afterwards, so the two agreed until the tree stopped
+    /// existing.
+    pub reachable: Reachability,
 }
 
-impl Placement {
-    /// The tree, for reading only.
-    ///
-    /// # Safety
-    /// The process must not have been torn down.
-    #[cfg(feature = "selftest")]
-    pub unsafe fn space(&self) -> AddressSpace {
-        unsafe { AddressSpace::at(self.root) }
-    }
+/// The questions `preflight` asks, and the answers it got.
+#[derive(Clone, Copy, Default)]
+pub struct Reachability {
+    /// The entry point and the stack were reachable from ring 3.
+    pub program: bool,
+    /// The kernel's heap, image and direct map, and a null pointer, were not.
+    pub kernel_hidden: bool,
+    /// Intermediates in the kernel's half carrying `USER`. Should be zero.
+    pub strays: usize,
 }
 
 /// Map one segment's pages and fill them from the file.

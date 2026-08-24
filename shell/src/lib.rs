@@ -36,6 +36,6 @@ mod parse;
 
 pub use builtin::{HELP, Outcome, run};
 pub use editor::{Editor, LINE_MAX};
-pub use host::{ClockInfo, Host, MemoryInfo, PeekError, TaskInfo};
+pub use host::{ClockInfo, Exit, Host, MemoryInfo, PeekError, TaskInfo};
 pub use key::Key;
 pub use parse::{Args, parse_number, split_argv};

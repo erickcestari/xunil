@@ -1,6 +1,6 @@
 //! The commands, and what running one does.
 
-use crate::host::{Host, PeekError};
+use crate::host::{Exit, Host, PeekError};
 use crate::parse::{parse_number, split_argv};
 
 /// What the shell should do next.
@@ -25,6 +25,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("clear", "blank the screen"),
     ("echo", "print the arguments"),
     ("peek", "read eight bytes at an address"),
+    ("run", "run a program from the initramfs"),
     ("ring3", "hand the console to the ring-3 shell"),
 ];
 
@@ -50,6 +51,7 @@ pub fn run<H: Host>(line: &str, host: &mut H) -> Outcome {
             let _ = host.write_str("\n");
         }
         "peek" => peek(args.arg(0), host),
+        "run" => run_program(args.arg(0), host),
         "ring3" => match host.hand_over() {
             Ok(()) => return Outcome::Done,
             Err(why) => {
@@ -61,6 +63,36 @@ pub fn run<H: Host>(line: &str, host: &mut H) -> Outcome {
         }
     }
     Outcome::Continue
+}
+
+/// `run <name>`, which blocks until the program is gone.
+///
+/// Blocking here rather than teaching `Outcome` about waiting, because a `run`
+/// that returned to the prompt while the program was still going is not what
+/// anybody means by running it.
+///
+/// The no-argument path prints and returns, and that is load-bearing: the
+/// self-tests walk `HELP` and run every name in it with no arguments, so a
+/// `run` that blocked or fell through to "not a command" would fail a case that
+/// has nothing to do with this.
+fn run_program<H: Host>(argument: Option<&str>, host: &mut H) {
+    let Some(name) = argument else {
+        let _ = host.write_str("run: a program, please\n");
+        return;
+    };
+
+    match host.spawn(name) {
+        Ok(Exit::Code(0)) => {}
+        Ok(Exit::Code(code)) => {
+            let _ = writeln!(host, "{name}: exit {code}");
+        }
+        Ok(Exit::Fault) => {
+            let _ = writeln!(host, "{name}: killed by a fault");
+        }
+        Err(why) => {
+            let _ = writeln!(host, "{name}: {why}");
+        }
+    }
 }
 
 fn help<H: Host>(host: &mut H) {

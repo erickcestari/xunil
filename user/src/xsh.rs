@@ -17,7 +17,7 @@ mod sys;
 
 use core::fmt;
 
-use xnuil_shell::{ClockInfo, Editor, Host, Key, MemoryInfo, Outcome, PeekError, TaskInfo};
+use xnuil_shell::{ClockInfo, Editor, Exit, Host, Key, MemoryInfo, Outcome, PeekError, TaskInfo};
 
 struct Syscalls;
 
@@ -99,6 +99,17 @@ impl Host for Syscalls {
             -2 => Err(PeekError::Refused),
             value => Ok(value as u64),
         }
+    }
+
+    fn spawn(&mut self, name: &str) -> Result<Exit, &'static str> {
+        // Two calls, not one. A syscall that blocked until the child finished
+        // could not be interrupted, and the shell would have no way to notice
+        // anything else while it waited.
+        let id = sys::spawn(name);
+        if id < 0 {
+            return Err("will not start");
+        }
+        Ok(Exit::decode(sys::wait(id as u64) as u64))
     }
 
     fn where_am_i(&self) -> &'static str {

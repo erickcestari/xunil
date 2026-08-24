@@ -20,7 +20,7 @@
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use xnuil_shell::{ClockInfo, Editor, Host, MemoryInfo, Outcome, PeekError, TaskInfo};
+use xnuil_shell::{ClockInfo, Editor, Exit, Host, MemoryInfo, Outcome, PeekError, TaskInfo};
 
 use crate::machine::Machine;
 use crate::memory::{self, VirtAddr};
@@ -119,6 +119,10 @@ impl Host for Kernel {
         hand_over(self.machine)
     }
 
+    fn spawn(&mut self, name: &str) -> Result<Exit, &'static str> {
+        run_program_by_name(name)
+    }
+
     fn where_am_i(&self) -> &'static str {
         "ring 0"
     }
@@ -169,6 +173,62 @@ pub fn clock_source() -> u8 {
         time::Source::Pit => 2,
         time::Source::None => 0,
     }
+}
+
+/// Start a program from the initramfs and wait for it to finish.
+///
+/// The whole of what phase 10 was for. It was not possible before, and not for
+/// want of a builtin: every program left its address space, its stack and its
+/// place in the task arena behind, so running one twice leaked twice and
+/// running sixty-five ever panicked the kernel.
+pub fn run_program_by_name(name: &str) -> Result<Exit, &'static str> {
+    let id = spawn_named(name)?;
+
+    Ok(match sched::wait_for_exit(id) {
+        sched::ExitStatus::Code(code) => Exit::Code(code),
+        sched::ExitStatus::Fault => Exit::Fault,
+    })
+}
+
+/// Start a program without waiting, for `SYS_SPAWN`.
+///
+/// Split out of [`run_program`] because ring 3 has to spawn and wait in two
+/// calls: a syscall that blocked until the child finished would be a syscall
+/// that cannot be interrupted, and the shell would have no way to notice
+/// anything else in the meantime.
+pub fn spawn_named(name: &str) -> Result<crate::task::TaskId, &'static str> {
+    let (ptr, len) = (
+        INITRD_PTR.load(Ordering::Relaxed),
+        INITRD_LEN.load(Ordering::Relaxed),
+    );
+    if ptr == 0 {
+        return Err("no initramfs");
+    }
+    // Published once at boot from the `Machine`, which a syscall cannot reach.
+    // The region is `MemoryKind::Initrd`, which `reclaim` never touches, so it
+    // is as static as the kernel image.
+    let initrd = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
+
+    let Some(image) = crate::initrd::find(initrd, name) else {
+        return Err("no such program");
+    };
+    let process = crate::process::Process::load(image).map_err(|_| "will not load")?;
+    sched::spawn_user(name, process).map_err(|_| "no room for another task")
+}
+
+/// The initramfs, for the paths that have no `Machine` in hand.
+///
+/// Two atomics rather than a lock, because the only writer is `main` at boot and
+/// the readers are syscalls: a lock would be a lock a `SYS_SPAWN` could contend
+/// for, to read a value that never changes.
+static INITRD_PTR: AtomicU64 = AtomicU64::new(0);
+static INITRD_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// # Safety
+/// Call once, at boot, with the `Machine`'s own slice.
+pub unsafe fn publish_initrd(initrd: &'static [u8]) {
+    INITRD_PTR.store(initrd.as_ptr() as u64, Ordering::Relaxed);
+    INITRD_LEN.store(initrd.len() as u64, Ordering::Relaxed);
 }
 
 /// Load `xsh` out of the initramfs and give it the console.

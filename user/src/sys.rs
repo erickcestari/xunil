@@ -19,6 +19,8 @@ pub const SYS_READ: u64 = 6;
 pub const SYS_INFO: u64 = 7;
 pub const SYS_PEEK: u64 = 8;
 pub const SYS_CLEAR: u64 = 9;
+pub const SYS_SPAWN: u64 = 10;
+pub const SYS_WAIT: u64 = 11;
 
 pub const INFO_MEMORY: u64 = 0;
 pub const INFO_TASK: u64 = 1;
@@ -95,6 +97,16 @@ pub fn info(kind: u64, index: u64, out: &mut [u8]) -> i64 {
             out.len() as u64,
         )
     }
+}
+
+/// Start a program from the initramfs. Returns its task id, or negative.
+pub fn spawn(name: &str) -> i64 {
+    unsafe { syscall3(SYS_SPAWN, name.as_ptr() as u64, name.len() as u64, 0) }
+}
+
+/// Wait for a task. Returns its exit encoded; see `xnuil_shell::Exit::decode`.
+pub fn wait(id: u64) -> i64 {
+    unsafe { syscall3(SYS_WAIT, id, 0, 0) }
 }
 
 /// Blank the console. Not an escape sequence: see `SYS_CLEAR` in the kernel.

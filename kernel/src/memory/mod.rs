@@ -256,3 +256,32 @@ pub unsafe fn protect(page: Page, flags: Flags, caching: Caching) -> Result<(), 
 pub unsafe fn unmap(page: Page) -> Result<Frame, MapError> {
     with_space(|space| unsafe { space.unmap(page) })
 }
+
+/// Undo a [`map_pages`], freeing every frame it handed out.
+///
+/// The counterpart, and it takes `KERNEL_SPACE` once for the whole run for the
+/// same reason that one does: 4096 pages of heap would otherwise be 4096
+/// acquisitions.
+///
+/// Best effort by design. A page that is already unmapped is not an error worth
+/// propagating -- the only caller is tearing something down, and stopping half
+/// way would leave a range that is neither mapped nor free and no way to name
+/// what is left. Returns how many frames actually came back, which is the number
+/// worth checking against.
+///
+/// # Safety
+/// Nothing may be using the range. Freeing a task's stack while it is standing
+/// on it is the mistake this exists to make possible.
+pub unsafe fn unmap_pages(start: Page, count: usize) -> usize {
+    with_space(|space| {
+        let mut freed = 0;
+        for index in 0..count {
+            let page = start.offset(index as u64);
+            if let Ok(frame) = unsafe { space.unmap(page) } {
+                free(frame);
+                freed += 1;
+            }
+        }
+        freed
+    })
+}

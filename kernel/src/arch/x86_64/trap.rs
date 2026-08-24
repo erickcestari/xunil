@@ -344,7 +344,7 @@ fn kill(frame: &TrapFrame) -> ! {
     println!();
     // Never returns, so `trap_return` is never reached and the frame this was
     // handed is abandoned along with the rest of the stack it sits on.
-    crate::sched::exit()
+    crate::sched::exit(crate::sched::ExitStatus::Fault)
 }
 
 fn fatal(frame: &TrapFrame) -> ! {

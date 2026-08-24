@@ -32,7 +32,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::arch::x86_64::{cpu, gdt};
 use crate::backtrace;
 use crate::memory::paging::{self, AddressSpace};
-use crate::memory::{self, Frame};
+use crate::memory::{self, Frame, Page, VirtAddr};
 use crate::process::Process;
 use crate::sync::IrqSpinLock;
 use crate::task::{SpawnError, State, Task, TaskId, switch};
@@ -390,18 +390,161 @@ pub unsafe fn preempt() {
     schedule();
 }
 
+/// How a task finished.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExitStatus {
+    /// It asked to stop, with this code.
+    Code(u64),
+    /// It was killed by a fault it was not allowed to cause.
+    Fault,
+}
+
+impl ExitStatus {
+    /// The shared crate's shape, so both shells and the syscall agree.
+    pub const fn encode(self) -> u64 {
+        match self {
+            Self::Code(code) => xnuil_shell::Exit::Code(code).encode(),
+            Self::Fault => xnuil_shell::Exit::Fault.encode(),
+        }
+    }
+}
+
+/// How many exits are remembered for somebody to collect.
+///
+/// The alternative is leaving the status on the `Task`, and that is the zombie
+/// problem: the reaper cannot free a task until its status has been read, and
+/// nothing reads the ones nobody waited for -- so they accumulate as corpses
+/// rather than as leaked frames, which is not an improvement.
+///
+/// A bounded ring instead. The reaper frees immediately and a waiter reads
+/// afterwards, at the price of a status being forgotten if sixteen other things
+/// exit first. That is a real limit and it is this one: a shell that waits for
+/// the program it just started will never see it.
+const REMEMBERED_EXITS: usize = 16;
+
+static EXITS: IrqSpinLock<ExitRing> = IrqSpinLock::new(ExitRing::new());
+
+struct ExitRing {
+    slots: [Option<(TaskId, ExitStatus)>; REMEMBERED_EXITS],
+    next: usize,
+}
+
+impl ExitRing {
+    const fn new() -> Self {
+        Self {
+            slots: [None; REMEMBERED_EXITS],
+            next: 0,
+        }
+    }
+
+    fn record(&mut self, id: TaskId, status: ExitStatus) {
+        self.slots[self.next] = Some((id, status));
+        self.next = (self.next + 1) % REMEMBERED_EXITS;
+    }
+
+    fn take(&mut self, id: TaskId) -> Option<ExitStatus> {
+        let slot = self
+            .slots
+            .iter()
+            .position(|entry| matches!(entry, Some((who, _)) if *who == id))?;
+        self.slots[slot].take().map(|(_, status)| status)
+    }
+}
+
+/// Wait for a task to finish, and collect how it went.
+///
+/// Blocks properly. The status is removed as it is read, so a second wait on the
+/// same id blocks forever rather than answering twice -- which is the right way
+/// round: a second waiter is a bug, and one that hangs is easier to find than
+/// one that gets a plausible answer.
+pub fn wait_for_exit(id: TaskId) -> ExitStatus {
+    wait_until(|| EXITS.lock().take(id))
+}
+
 /// Stop running this task, for good.
-pub fn exit() -> ! {
+pub fn exit(status: ExitStatus) -> ! {
     {
         let mut guard = SCHEDULER.lock();
         if let Some(scheduler) = guard.as_mut() {
             let current = scheduler.current;
             scheduler.tasks[current].state = State::Exited;
+            EXITS.lock().record(scheduler.tasks[current].id, status);
         }
     }
+
+    // Before the switch, because after it there is no "before" -- this task
+    // never runs again. Without it the reaper and anything in `wait_for_exit`
+    // are only re-checked when somebody presses a key, which is a shell that
+    // hangs after the program it started has already finished.
+    wake_all();
+
     schedule();
     unreachable!("an exited task was scheduled again")
 }
+
+/// Lift one finished task out of the run queue.
+///
+/// Returns it rather than freeing it, because freeing takes `KERNEL_SPACE` and
+/// the run-queue lock is held here. `spawn` makes the same argument in the other
+/// direction: it builds the task outside the lock because mapping takes
+/// `KERNEL_SPACE`, and unmapping has exactly the same constraint.
+fn take_exited() -> Option<Box<Task>> {
+    let mut guard = SCHEDULER.lock();
+    let scheduler = guard.as_mut()?;
+
+    let index = scheduler
+        .tasks
+        .iter()
+        .position(|task| task.state == State::Exited)?;
+
+    // A task is only `Exited` once it has switched away, so `current` is
+    // somebody else by the time anything can see this. Cheaper to assert than
+    // to reason about every time.
+    assert!(
+        index != scheduler.current,
+        "reaping the task that is running",
+    );
+
+    // `current` is an index, so removing anything before it moves it. This is
+    // the reason nothing was ever removed from this `Vec` until now.
+    if index < scheduler.current {
+        scheduler.current -= 1;
+    }
+    Some(scheduler.tasks.remove(index))
+}
+
+/// Frees what exited tasks left behind.
+///
+/// Phase 6's Wants predicted this task and said why it has to be one: a task
+/// cannot free the stack it is standing on, so somebody else has to, and
+/// "somebody else" needs to be woken when there is work. Phase 8 built the
+/// waking.
+pub extern "C" fn reaper(_: u64) {
+    loop {
+        let task = wait_until(take_exited);
+
+        // Out here, with no lock held. The unmap takes `KERNEL_SPACE` and the
+        // drop takes the allocator and the heap.
+        let (low, high) = task.stack;
+        let pages = ((high - low) / Page::SIZE) as usize;
+        let freed = unsafe { memory::unmap_pages(Page::containing(VirtAddr::new(low)), pages) };
+        debug_assert_eq!(freed, pages, "a task stack was not fully mapped");
+
+        if let Some(slot) = task.slot {
+            // After the unmap, never before. A slot handed back while its stack
+            // is still mapped is a slot the next spawn maps *again*, on top of
+            // pages that are already there.
+            crate::task::release_slot(slot);
+        }
+
+        REAPED.fetch_add(1, Ordering::Relaxed);
+        // And this is where the address space goes, if it had one.
+        drop(task);
+    }
+}
+
+/// Tasks freed. Rises where `census`'s total falls.
+pub static REAPED: AtomicU64 = AtomicU64::new(0);
 
 /// Runs when nothing else can.
 ///

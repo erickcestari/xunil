@@ -157,7 +157,7 @@ fn report_round_trip() {
     memory::free(frame);
 }
 
-const fn yes_no(value: bool) -> &'static str {
+pub(crate) const fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
@@ -355,6 +355,15 @@ pub fn tasks() {
     println!("tasks");
     println!("  current       {:?}", sched::current_id());
     println!("  tasks         {total} total, {alive} alive, {blocked} blocked");
+    // Slots rather than tasks, because they are now the thing that runs out.
+    // `MAX_TASKS` used to bound how many could ever be spawned; it bounds how
+    // many can exist at once, and this is the number that says how close it is.
+    println!(
+        "  stack slots   {} of {} in use, {} tasks reaped",
+        crate::task::occupied_slots().count(),
+        crate::task::MAX_TASKS,
+        sched::REAPED.load(Ordering::Relaxed),
+    );
     sched::for_each(|id, name, state| {
         println!("    {:?}  {name:<8} {state:?}", id);
     });

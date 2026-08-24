@@ -57,6 +57,18 @@ pub const SYS_READ: u64 = 6;
 pub const SYS_INFO: u64 = 7;
 /// Eight bytes at an address, if ring 3 is allowed to have them.
 pub const SYS_PEEK: u64 = 8;
+/// Start a program from the initramfs. Returns its task id.
+pub const SYS_SPAWN: u64 = 10;
+/// Wait for a task to finish. Returns its exit, encoded.
+pub const SYS_WAIT: u64 = 11;
+
+/// Longest program name a `SYS_SPAWN` will look at.
+///
+/// The initramfs holds member names of at most a hundred bytes, and nothing in
+/// it is called anything like that long. The bound is here so the copy has a
+/// stack buffer rather than a heap one.
+const NAME_MAX: usize = 32;
+
 /// Blank the console.
 ///
 /// A call rather than an escape sequence, because the console is two devices
@@ -273,7 +285,7 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
 
     frame.rax = match frame.rax {
         SYS_WRITE => write(frame.rdi, frame.rsi),
-        SYS_EXIT => sched::exit(),
+        SYS_EXIT => sched::exit(sched::ExitStatus::Code(frame.rdi)),
         SYS_YIELD => {
             sched::yield_now();
             0
@@ -296,6 +308,8 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
             crate::console::clear();
             0
         }
+        SYS_SPAWN => spawn(frame.rdi, frame.rsi),
+        SYS_WAIT => wait(frame.rdi),
         _ => ENOSYS,
     };
 }
@@ -415,6 +429,40 @@ fn peek(address: u64) -> u64 {
         Some(8) => u64::from_le_bytes(bytes),
         _ => EFAULT,
     }
+}
+
+/// Start a program named by a user pointer.
+///
+/// The name is copied in and then compared, never borrowed: a `&str` pointing
+/// into ring 3's memory is a string another thread can change between the
+/// lookup and the load.
+fn spawn(ptr: u64, len: u64) -> u64 {
+    let len = len as usize;
+    if len > NAME_MAX {
+        return EFAULT;
+    }
+    let mut buffer = [0u8; NAME_MAX];
+    let Some(copied) = crate::uaccess::copy_from_user(&mut buffer[..len], ptr) else {
+        return EFAULT;
+    };
+    if copied != len {
+        return EFAULT;
+    }
+    let Ok(name) = core::str::from_utf8(&buffer[..len]) else {
+        return EFAULT;
+    };
+
+    // Ring 3 does not get the `Machine`, and does not need it: the initramfs is
+    // a `&'static [u8]` the kernel already holds.
+    match crate::shell::spawn_named(name) {
+        Ok(id) => id.0,
+        Err(_) => ENOSYS,
+    }
+}
+
+/// Wait for a task and return how it went, encoded.
+fn wait(id: u64) -> u64 {
+    sched::wait_for_exit(crate::task::TaskId(id)).encode()
 }
 
 /// A number ring 3 wanted the kernel to see.
