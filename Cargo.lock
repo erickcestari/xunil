@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "xnuil-boot-info",
  "xnuil-elf",
+ "xnuil-shell",
 ]
 
 [[package]]
@@ -28,4 +29,11 @@ version = "0.1.0"
 
 [[package]]
 name = "xnuil-init"
+version = "0.1.0"
+dependencies = [
+ "xnuil-shell",
+]
+
+[[package]]
+name = "xnuil-shell"
 version = "0.1.0"

@@ -36,6 +36,7 @@ use crate::task::State;
 use crate::time;
 use crate::uaccess;
 use crate::{print, println};
+use xnuil_shell::Host;
 
 static PASSED: AtomicU32 = AtomicU32::new(0);
 static FAILED: AtomicU32 = AtomicU32::new(0);
@@ -501,6 +502,299 @@ fn test_reading_an_unmapped_user_address_recovers() -> bool {
 /// "both mechanisms work" checkable instead of "at least one does".
 fn test_both_pointer_mechanisms_fired() -> bool {
     uaccess::REFUSED.load(Ordering::Relaxed) >= 1 && uaccess::FAULTED.load(Ordering::Relaxed) >= 1
+}
+
+/// A [`Host`] that writes into a buffer instead of at a person.
+///
+/// The reason the trait exists in the shape it does. Every builtin and the whole
+/// editor can be run here with no keyboard, no console, no task and no ring 3 --
+/// so the cases below are ordinary assertions on text rather than something only
+/// reachable by typing and looking.
+struct Capture {
+    text: [u8; 1024],
+    len: usize,
+    /// Cells the editor asked to erase, and cells it asked to move back over.
+    erased: usize,
+    moved: usize,
+}
+
+impl Capture {
+    const fn new() -> Self {
+        Self {
+            text: [0; 1024],
+            len: 0,
+            erased: 0,
+            moved: 0,
+        }
+    }
+
+    fn seen(&self) -> &str {
+        core::str::from_utf8(&self.text[..self.len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Write for Capture {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for &byte in text.as_bytes() {
+            if self.len < self.text.len() {
+                self.text[self.len] = byte;
+                self.len += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Host for Capture {
+    fn backspace(&mut self) {
+        self.erased += 1;
+        self.len = self.len.saturating_sub(1);
+    }
+
+    fn move_left(&mut self) {
+        self.moved += 1;
+        self.len = self.len.saturating_sub(1);
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn memory(&mut self) -> Option<xnuil_shell::MemoryInfo> {
+        Some(xnuil_shell::MemoryInfo {
+            frames_total: 1000,
+            frames_free: 400,
+            heap_used: 2048,
+            heap_size: 16 * 1024 * 1024,
+            heap_live: 7,
+            page_tables: 268,
+        })
+    }
+
+    fn task(&mut self, index: usize) -> Option<xnuil_shell::TaskInfo> {
+        let mut info = xnuil_shell::TaskInfo {
+            id: index as u64,
+            state: 2,
+            name_len: 3,
+            name: [0; 16],
+        };
+        info.name[..3].copy_from_slice(b"kbd");
+        (index < 2).then_some(info)
+    }
+
+    fn clock(&mut self) -> xnuil_shell::ClockInfo {
+        xnuil_shell::ClockInfo {
+            uptime_us: 3_661_400_000,
+            ticks: 3_661_400,
+            source: 1,
+        }
+    }
+
+    fn peek(&mut self, address: u64) -> Result<u64, xnuil_shell::PeekError> {
+        match address {
+            0 => Err(xnuil_shell::PeekError::Unmapped),
+            0xdead_0000_0000_0000 => Err(xnuil_shell::PeekError::NonCanonical),
+            _ => Ok(0x4142_4344_4546_4748),
+        }
+    }
+
+    fn where_am_i(&self) -> &'static str {
+        "a test"
+    }
+}
+
+/// A line becomes arguments, and a word becomes a number.
+fn test_shell_parsing() -> bool {
+    let mut ok = true;
+
+    let args = xnuil_shell::split_argv("  peek   0x1000  ");
+    if args.command() != Some("peek") || args.arg(0) != Some("0x1000") || args.len() != 2 {
+        println!("       split_argv mishandled leading and repeated spaces");
+        ok = false;
+    }
+    if !xnuil_shell::split_argv("   ").is_empty() {
+        println!("       a line of spaces is not an empty command");
+        ok = false;
+    }
+
+    let cases: [(&str, Option<u64>); 9] = [
+        ("0", Some(0)),
+        ("42", Some(42)),
+        ("0x10", Some(16)),
+        ("0XfF", Some(255)),
+        ("0b1011", Some(11)),
+        ("0o17", Some(15)),
+        ("0xffff_ffff_8000_0000", Some(0xffff_ffff_8000_0000)),
+        // Would wrap into a different address that might well be mapped, which
+        // is why the parser is checked rather than wrapping.
+        ("0x1_0000_0000_0000_0000", None),
+        ("twelve", None),
+    ];
+    for (text, want) in cases {
+        let got = xnuil_shell::parse_number(text);
+        if got != want {
+            println!("       parse_number({text:?}) = {got:?}, wanted {want:?}");
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// The editor, as a table of key sequences.
+///
+/// Pure: no console, no keyboard, no task. Every one of these is an off-by-one
+/// waiting to happen and none of them faults when it is wrong -- the line simply
+/// comes out different, which is exactly the kind of bug that needs asserting on
+/// rather than looking at.
+fn test_the_editor() -> bool {
+    use xnuil_shell::{Editor, Key};
+
+    fn chars(text: &str) -> impl Iterator<Item = Key> + '_ {
+        text.chars().map(Key::Char)
+    }
+
+    let cases: &[(&str, &[Key], &str)] = &[
+        ("plain typing", &[], "echo hi"),
+        (
+            "backspace removes the last character",
+            &[Key::Backspace],
+            "echo h",
+        ),
+        // At column zero there is nothing behind the cursor. It must do nothing
+        // rather than underflow.
+        (
+            "backspace at the start does nothing",
+            &[Key::Home, Key::Backspace],
+            "echo hi",
+        ),
+        (
+            "home then a character inserts at the front",
+            &[Key::Home, Key::Char('!')],
+            "!echo hi",
+        ),
+        (
+            "left then delete removes under the cursor",
+            &[Key::Left, Key::Delete],
+            "echo h",
+        ),
+        (
+            "delete at the end does nothing",
+            &[Key::End, Key::Delete],
+            "echo hi",
+        ),
+        (
+            "ctrl-a is home",
+            &[Key::Char('\x01'), Key::Char('>')],
+            ">echo hi",
+        ),
+        (
+            "ctrl-k kills to the end",
+            &[Key::Left, Key::Char('\x0b')],
+            "echo h",
+        ),
+        ("ctrl-u kills the line", &[Key::Char('\x15')], ""),
+        ("ctrl-w kills a word", &[Key::Char('\x17')], "echo "),
+    ];
+
+    let mut ok = true;
+    for (name, tail, want) in cases {
+        let mut editor = Editor::new();
+        let mut host = Capture::new();
+        for key in chars("echo hi").chain(tail.iter().copied()) {
+            editor.feed(key, &mut host);
+        }
+        if editor.line() != *want {
+            println!("       {name}: {:?}, wanted {want:?}", editor.line());
+            ok = false;
+        }
+    }
+
+    // Enter hands the line over and leaves the buffer empty for the next one.
+    let mut editor = Editor::new();
+    let mut host = Capture::new();
+    for key in chars("mem") {
+        editor.feed(key, &mut host);
+    }
+    let finished = editor.feed(Key::Enter, &mut host).map(str::len);
+    if finished != Some(3) || !editor.line().is_empty() {
+        println!(
+            "       Enter returned {finished:?} and left {:?}",
+            editor.line()
+        );
+        ok = false;
+    }
+
+    // And Up brings it back, which is the only editor state that outlives a line.
+    for key in chars("ps") {
+        editor.feed(key, &mut host);
+    }
+    editor.feed(Key::Up, &mut host);
+    if editor.line() != "mem" {
+        println!("       Up recalled {:?}, wanted \"mem\"", editor.line());
+        ok = false;
+    }
+    ok
+}
+
+/// Every command `help` lists is a command that runs.
+///
+/// The commonest way for a shell's help to be wrong is for it to be written
+/// twice, so this runs each name and checks the dispatcher did not fall through
+/// to "not a command". It is the whole reason the table is a table.
+fn test_help_matches_the_dispatcher() -> bool {
+    let mut ok = true;
+    for (name, _) in xnuil_shell::HELP {
+        let mut host = Capture::new();
+        xnuil_shell::run(name, &mut host);
+        if host.seen().contains("not a command") {
+            println!("       help lists {name}, which the dispatcher does not know");
+            ok = false;
+        }
+    }
+
+    // And the converse, so the check is not vacuous.
+    let mut host = Capture::new();
+    xnuil_shell::run("nonesuch", &mut host);
+    if !host.seen().contains("not a command") {
+        println!("       an unknown command was accepted: {:?}", host.seen());
+        ok = false;
+    }
+    ok
+}
+
+/// The builtins print what they were given.
+fn test_the_builtins() -> bool {
+    let mut ok = true;
+    for (line, wanted) in [
+        ("echo one two", "one two\n"),
+        ("mem", "600 used"),
+        ("uptime", "1h 01m 01.4s"),
+        ("peek 0x1000", "HGFEDCBA"),
+        ("peek 0", "nothing maps it"),
+        ("peek 0xdead000000000000", "not a canonical address"),
+        ("peek zzz", "not a number"),
+        ("ring3", "already in ring 3"),
+    ] {
+        let mut host = Capture::new();
+        xnuil_shell::run(line, &mut host);
+        if !host.seen().contains(wanted) {
+            println!(
+                "       {line:?} printed {:?}, wanted {wanted:?}",
+                host.seen()
+            );
+            ok = false;
+        }
+    }
+
+    // `peek` prints the bytes little-endian, so the string reads backwards from
+    // the hex. Worth pinning: getting it the other way round looks plausible.
+    let mut host = Capture::new();
+    xnuil_shell::run("peek 0x1000", &mut host);
+    if !host.seen().contains("0x4142434445464748") {
+        println!("       peek printed {:?}", host.seen());
+        ok = false;
+    }
+    ok
 }
 
 /// Give the ring-3 program time to finish its scripted sequence.
@@ -2269,6 +2563,14 @@ pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
         "apic: the local apic is enabled and quiet",
         test_the_local_apic_is_healthy(),
     );
+    record("shell: parsing", test_shell_parsing());
+    record("shell: the editor", test_the_editor());
+    record(
+        "shell: help matches the dispatcher",
+        test_help_matches_the_dispatcher(),
+    );
+    record("shell: the builtins", test_the_builtins());
+
     record("keyboard: irq1 is routed", test_irq1_is_routed());
     record(
         "keyboard: an injected scancode becomes a key",
@@ -2327,6 +2629,7 @@ pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
         "console: the back buffer matches the screen",
         test_the_back_buffer_matches_the_screen(),
     );
+
 
     // Terminal by nature: there is no returning from a stack overflow, so this
     // runs last and the #DF handler reports it.

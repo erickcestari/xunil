@@ -32,33 +32,13 @@ use crate::drivers::ps2;
 use crate::sched;
 use crate::sync::IrqSpinLock;
 
-/// A key, as a terminal would describe it.
+/// Re-exported from `xnuil-shell`, where both shells can see it.
 ///
-/// `Char` has the modifiers already applied -- shift and caps folded into the
-/// character, and Ctrl folded to the control code it produces -- so a line
-/// editor can be written without knowing that modifiers exist. Everything a
-/// character cannot express gets a name, which is the whole reason this is not a
-/// `u8`: phase 9 needs Backspace and Left to be different from the bytes they
-/// are not.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Key {
-    Char(char),
-    Enter,
-    Backspace,
-    Tab,
-    Escape,
-    Up,
-    Down,
-    Left,
-    Right,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-    Insert,
-    Delete,
-    Function(u8),
-}
+/// It used to be defined here, next to the decoder that produces it. Phase 9
+/// moved it, because a ring-3 shell consumes the same enum and cannot link the
+/// kernel -- and two definitions of what Backspace is would drift the moment one
+/// of them gained a variant.
+pub use xnuil_shell::Key;
 
 pub static DECODED: AtomicU64 = AtomicU64::new(0);
 pub static KEYS_DROPPED: AtomicU64 = AtomicU64::new(0);
