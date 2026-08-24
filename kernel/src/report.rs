@@ -297,6 +297,13 @@ fn report_keyboard() {
         ps2::pending(),
     );
     println!(
+        "  serial in     {}, {} bytes, {} dropped, {} waiting to decode",
+        crate::drivers::serial::route().name(),
+        crate::drivers::serial::BYTES.load(Ordering::Relaxed),
+        crate::drivers::serial::DROPPED.load(Ordering::Relaxed),
+        crate::drivers::serial::pending(),
+    );
+    println!(
         "  keys          {} decoded, {} dropped, {} waiting to be read",
         input::DECODED.load(Ordering::Relaxed),
         input::KEYS_DROPPED.load(Ordering::Relaxed),

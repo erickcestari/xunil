@@ -31,6 +31,11 @@ user_rustflags := "-C relocation-model=static" \
     + " -C link-arg=-Tuser/linker.ld" \
     + " -C link-arg=-znoexecstack"
 
+# `mon:stdio` rather than `stdio`, since phase 10: with plain `stdio` qemu takes
+# Ctrl-C for itself, and the shell now reads that line -- so `^C` at the prompt
+# would kill the machine instead of abandoning the line. Quit with `Ctrl-A X`,
+# which docs/TESTING.md already documents as the way out.
+#
 # The ESP is handed to QEMU as a directory. Its vvfat driver presents it to the
 # firmware as a FAT volume, which is why no mkfs.fat is needed to iterate.
 # Everything except the machine model, which `test-pit` varies.
@@ -41,7 +46,7 @@ qemu_flags := "" \
     + " -drive if=pflash,unit=1,format=raw,file=build/OVMF_VARS.fd" \
     + " -drive format=raw,file=fat:rw:build/esp" \
     + " -device isa-debug-exit,iobase=0xf4,iosize=0x04" \
-    + " -serial stdio"
+    + " -serial mon:stdio"
 
 qemu_base := "qemu-system-x86_64 -machine q35" + qemu_flags
 

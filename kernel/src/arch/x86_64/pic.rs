@@ -99,9 +99,11 @@ const EOI: u8 = 0x20;
 
 /// Let one line through, leaving every other mask alone.
 ///
-/// Not "clear the mask": COM1 sits on IRQ4 and the serial driver deliberately
-/// leaves the UART's own interrupts off rather than handling them, so opening
-/// every line would deliver something nothing is waiting for.
+/// Not "clear the mask": most of the eight lines belong to devices this kernel
+/// has no driver for, so opening all of them would deliver interrupts nothing is
+/// waiting for. Two are open on the fallback path -- IRQ0 for the 8254 and IRQ1
+/// for the keyboard -- and IRQ4 joined them in phase 10, when the serial port
+/// learned to receive.
 ///
 /// # Safety
 /// Only once `MASTER_BASE + irq` is a vector something handles.

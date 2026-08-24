@@ -20,7 +20,7 @@ use crate::acpi;
 use crate::arch::x86_64::{apic, cpu, ioapic, percpu, pic, syscall};
 use crate::arch::x86_64::{gdt, qemu, trap};
 use crate::console::{self, framebuffer::Color};
-use crate::drivers::ps2;
+use crate::drivers::{ps2, serial};
 use crate::initrd;
 use crate::input;
 use crate::layout;
@@ -898,6 +898,128 @@ fn test_handing_over_to_ring_three() -> bool {
         return false;
     }
     true
+}
+
+/// A byte looped back through the UART arrives as a key.
+///
+/// The serial counterpart of `keyboard: an injected scancode becomes a key`, and
+/// it needs the same trick for the same reason: `just test` runs with stdin from
+/// `/dev/null`, so nothing outside can type. The UART's own loopback mode wires
+/// the transmitter to the receiver, which is what `init` already uses to find
+/// out whether there is a chip there at all.
+///
+/// What it exercises is the real device raising a real IRQ4 into the real
+/// handler and decoder, rather than a synthetic push into the ring.
+fn test_a_looped_back_byte_becomes_a_key() -> bool {
+    if serial::route() == serial::Route::None {
+        println!("       serial input is not routed");
+        return false;
+    }
+
+    let before = serial::BYTES.load(Ordering::Relaxed);
+    unsafe { serial::inject(b'a') };
+    if !wait_for(|| serial::BYTES.load(Ordering::Relaxed) > before) {
+        println!("       the loopback byte never raised an interrupt");
+        return false;
+    }
+    if !wait_for(|| input::pending() > 0) {
+        println!("       the byte arrived but never decoded");
+        return false;
+    }
+    let key = input::read();
+    if key != input::Key::Char('a') {
+        println!("       decoded {key:?}, wanted Char('a')");
+        return false;
+    }
+
+    // And a burst, in order, which is what an escape sequence and a paste both
+    // are. Loaded with interrupts off so the bytes pile up rather than being
+    // taken one at a time.
+    //
+    // This does *not* cover the handler's drain loop, and it is worth saying so
+    // rather than implying otherwise. A 16550 raises one interrupt for a whole
+    // FIFO, so a handler that reads once should strand the rest -- but QEMU
+    // re-raises per byte, so the single-read version passes this too. Confirmed
+    // by injecting it. The loop stays because the hardware the datasheet
+    // describes needs it; on this emulator nothing can tell.
+    let before = serial::BYTES.load(Ordering::Relaxed);
+    let burst = b"xyz";
+    let reenable = cpu::interrupts_enabled();
+    cpu::disable_interrupts();
+    for &byte in burst {
+        unsafe { serial::inject(byte) };
+    }
+    if reenable {
+        unsafe { cpu::enable_interrupts() };
+    }
+
+    if !wait_for(|| serial::BYTES.load(Ordering::Relaxed) >= before + burst.len() as u64) {
+        println!(
+            "       {} of {} burst bytes arrived; the handler reads once",
+            serial::BYTES.load(Ordering::Relaxed) - before,
+            burst.len(),
+        );
+        return false;
+    }
+    for &want in burst {
+        if !wait_for(|| input::pending() > 0) {
+            println!("       a burst byte never decoded");
+            return false;
+        }
+        let key = input::read();
+        if key != input::Key::Char(want as char) {
+            println!("       burst decoded {key:?}, wanted {:?}", want as char);
+            return false;
+        }
+    }
+    true
+}
+
+/// The terminal decoder, as a table.
+///
+/// A terminal speaks bytes and escape sequences where the 8042 speaks scancodes,
+/// so this is a second decoder rather than a second caller of the first. Fed
+/// directly: the wire is covered once, above, and these are the cases where the
+/// interesting thing is which byte means what.
+fn test_the_terminal_decoder() -> bool {
+    use input::{Key, Terminal};
+
+    let cases: &[(&str, &[u8], Option<Key>)] = &[
+        ("a plain character", b"a", Some(Key::Char('a'))),
+        ("carriage return is Enter", b"\r", Some(Key::Enter)),
+        // A terminal sends one or the other for the Backspace key depending on
+        // a setting, so both have to mean it or the key does nothing.
+        ("DEL is Backspace", b"\x7f", Some(Key::Backspace)),
+        ("BS is Backspace", b"\x08", Some(Key::Backspace)),
+        // Ctrl chords need no mapping: they arrive as the control codes the
+        // editor already matches on.
+        ("ctrl-a passes through", b"\x01", Some(Key::Char('\x01'))),
+        // The prefix alone completes nothing.
+        ("a lone bracket is nothing yet", b"\x1b[", None),
+        ("ESC [ A is Up", b"\x1b[A", Some(Key::Up)),
+        ("ESC [ D is Left", b"\x1b[D", Some(Key::Left)),
+        // Application mode sends `O` where normal mode sends `[`.
+        ("ESC O C is Right", b"\x1bOC", Some(Key::Right)),
+        ("ESC [ 3 ~ is Delete", b"\x1b[3~", Some(Key::Delete)),
+        ("ESC [ 6 ~ is PageDown", b"\x1b[6~", Some(Key::PageDown)),
+        ("ESC [ H is Home", b"\x1b[H", Some(Key::Home)),
+        // An escape followed by something that is not a sequence is the key.
+        ("a bare escape", b"\x1bz", Some(Key::Escape)),
+    ];
+
+    let mut ok = true;
+    for (name, bytes, want) in cases {
+        let mut decoder = Terminal::new();
+        let mut got = None;
+        for &byte in *bytes {
+            got = decoder.feed(byte);
+        }
+        if got != *want {
+            println!("       {name}: {bytes:02x?} gave {got:?}, wanted {want:?}");
+            ok = false;
+        }
+    }
+    ok
 }
 
 /// Backspace moves the cursor back, erases the cell, and keeps the copy honest.
@@ -2301,12 +2423,19 @@ fn test_the_local_apic_is_healthy() -> bool {
 /// says which line before anything has to arrive.
 fn test_the_pic_is_where_it_should_be() -> bool {
     let (master, slave) = pic::masks();
-    let want_master = match time::source() {
-        // IRQ0 for the 8254, and IRQ1 for the keyboard if it came up.
-        time::Source::Pit if ps2::route() == ps2::Route::Pic => 0xfc,
-        time::Source::Pit => 0xfe,
-        _ => 0xff,
-    };
+    // Computed from what actually came up rather than written down. Every line
+    // this kernel opens is a device it drives, and the list has grown once a
+    // phase: IRQ0 for the 8254, IRQ1 for the keyboard, IRQ4 for the serial port.
+    let mut want_master = 0xffu8;
+    if time::source() == time::Source::Pit {
+        want_master &= !(1 << 0);
+    }
+    if ps2::route() == ps2::Route::Pic {
+        want_master &= !(1 << 1);
+    }
+    if serial::route() == serial::Route::Pic {
+        want_master &= !(1 << 4);
+    }
     if master != want_master || slave != 0xff {
         println!("       masks {master:#04x}/{slave:#04x}, wanted {want_master:#04x}/0xff");
         return false;
@@ -2969,8 +3098,12 @@ fn test_a_lock_holder_is_not_preempted() -> bool {
 /// this phase added a task that never exits, and it would have gone red for a
 /// reason that has nothing to do with what it is testing.
 fn test_exited_tasks_are_not_scheduled() -> bool {
-    // Boot, idle and the reaper, plus the decoder when there is a keyboard.
-    let permanent = 3 + usize::from(ps2::route() != ps2::Route::None);
+    // Boot, idle and the reaper, plus a decoder task per input source that came
+    // up. Computed rather than written down, which is the whole reason it
+    // survived a phase that added two more of them.
+    let permanent = 3
+        + usize::from(ps2::route() != ps2::Route::None)
+        + usize::from(serial::route() != serial::Route::None);
     let (_, alive_before, _, _) = sched::census();
     // The *total*, not just the living. Before phase 10 an exited task stayed in
     // the queue forever and only `alive` could fall; now the reaper removes it,
@@ -3274,6 +3407,12 @@ pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
         test_help_matches_the_dispatcher(),
     );
     record("shell: the builtins", test_the_builtins());
+
+    record(
+        "serial: a looped-back byte becomes a key",
+        test_a_looped_back_byte_becomes_a_key(),
+    );
+    record("serial: the terminal decoder", test_the_terminal_decoder());
 
     record("keyboard: irq1 is routed", test_irq1_is_routed());
     record(

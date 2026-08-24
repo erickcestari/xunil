@@ -28,7 +28,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::drivers::ps2;
+use crate::drivers::{ps2, serial};
 use crate::sched;
 use crate::sync::IrqSpinLock;
 
@@ -102,18 +102,139 @@ pub fn pending() -> usize {
     KEYS.lock().len
 }
 
+/// Hand a decoded key to whoever is reading.
+///
+/// Two producers now, and the consumer cannot tell them apart -- which is the
+/// point. A key is a key whether somebody pressed it on the PS/2 keyboard or
+/// sent it down the serial line, and `read` has never had to care.
+pub fn push(key: Key) {
+    DECODED.fetch_add(1, Ordering::Relaxed);
+    if !KEYS.lock().push(key) {
+        KEYS_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    sched::wake_all();
+}
+
+/// What a terminal sends, turned into the same keys a keyboard produces.
+///
+/// A terminal speaks bytes and escape sequences where the 8042 speaks scancodes,
+/// so this is a second decoder rather than a second caller of the first one.
+/// What they have in common is the enum they produce, which is why `Key` moved
+/// into the shared crate in phase 9.
+///
+/// Three states, because that is how many an ANSI sequence needs: an ordinary
+/// byte, one that followed `ESC`, and one that followed `ESC [`. Anything
+/// unrecognised drops back to the start rather than being echoed, since a
+/// half-understood escape printed literally is worse than a keystroke lost.
+#[derive(Default)]
+pub struct Terminal {
+    state: TerminalState,
+    /// Digits gathered between `[` and the final byte, for `ESC [ 3 ~`.
+    parameter: u8,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TerminalState {
+    #[default]
+    Ground,
+    Escape,
+    Bracket,
+}
+
+impl Terminal {
+    pub const fn new() -> Self {
+        Self {
+            state: TerminalState::Ground,
+            parameter: 0,
+        }
+    }
+
+    /// Feed one byte. `Some` when it completed a key.
+    pub fn feed(&mut self, byte: u8) -> Option<Key> {
+        match self.state {
+            TerminalState::Ground => self.ground(byte),
+            TerminalState::Escape => {
+                self.state = TerminalState::Ground;
+                match byte {
+                    b'[' | b'O' => {
+                        // `O` rather than `[` is what a terminal in application
+                        // mode sends for the arrows and Home/End. Same keys.
+                        self.state = TerminalState::Bracket;
+                        self.parameter = 0;
+                        None
+                    }
+                    // `ESC` then anything else is Alt-that, which nothing here
+                    // does anything with. The Escape is what was meant.
+                    _ => Some(Key::Escape),
+                }
+            }
+            TerminalState::Bracket => {
+                if byte.is_ascii_digit() {
+                    self.parameter = self.parameter.saturating_mul(10) + (byte - b'0');
+                    return None;
+                }
+                self.state = TerminalState::Ground;
+                match byte {
+                    b'A' => Some(Key::Up),
+                    b'B' => Some(Key::Down),
+                    b'C' => Some(Key::Right),
+                    b'D' => Some(Key::Left),
+                    b'H' => Some(Key::Home),
+                    b'F' => Some(Key::End),
+                    b'~' => match self.parameter {
+                        1 | 7 => Some(Key::Home),
+                        2 => Some(Key::Insert),
+                        3 => Some(Key::Delete),
+                        4 | 8 => Some(Key::End),
+                        5 => Some(Key::PageUp),
+                        6 => Some(Key::PageDown),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn ground(&mut self, byte: u8) -> Option<Key> {
+        Some(match byte {
+            0x1b => {
+                self.state = TerminalState::Escape;
+                return None;
+            }
+            // Both, because which one a terminal sends for the Backspace key is
+            // a setting rather than a standard, and getting it wrong means the
+            // key does nothing.
+            0x08 | 0x7f => Key::Backspace,
+            b'\r' | b'\n' => Key::Enter,
+            b'\t' => Key::Tab,
+            // Everything else passes through as a character, control codes
+            // included -- which is exactly what the editor wants: it matches on
+            // `Char('\x01')` for Ctrl-A and the rest, so the chords need no
+            // mapping at all.
+            byte => Key::Char(byte as char),
+        })
+    }
+}
+
+/// The serial decoder task.
+pub extern "C" fn terminal(_: u64) {
+    let mut state = Terminal::new();
+    loop {
+        let byte = sched::wait_until(serial::take_byte);
+        if let Some(key) = state.feed(byte) {
+            push(key);
+        }
+    }
+}
+
 /// The decoder task: sleep, decode what arrived, sleep again.
 pub extern "C" fn decoder(_: u64) {
     let mut state = Decoder::new();
     loop {
         let scancode = sched::wait_until(ps2::take_scancode);
         if let Some(key) = state.feed(scancode) {
-            DECODED.fetch_add(1, Ordering::Relaxed);
-            if !KEYS.lock().push(key) {
-                KEYS_DROPPED.fetch_add(1, Ordering::Relaxed);
-            }
-            // Somebody may be blocked in `read`.
-            sched::wake_all();
+            push(key);
         }
     }
 }

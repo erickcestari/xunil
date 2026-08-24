@@ -164,6 +164,12 @@ fn run(machine: Machine) -> ! {
         println!("  keyboard      not usable ({error:?})");
     }
 
+    // The other way in. Same shape as the keyboard, one line later, and the
+    // reason `just run-headless` stops being a one-way log.
+    if let Err(error) = unsafe { drivers::serial::init_receive(machine.serial_present) } {
+        println!("  serial in     not usable ({error:?})");
+    }
+
     // The test build wants this context too -- a failing fault test is much
     // easier to read next to cr3 and the memory totals -- just without the
     // forty-line region dump.
@@ -221,6 +227,9 @@ fn run(machine: Machine) -> ! {
         if drivers::ps2::route() != drivers::ps2::Route::None {
             sched::spawn("kbd", input::decoder, 0).expect("could not spawn the decoder task");
         }
+        if drivers::serial::route() != drivers::serial::Route::None {
+            sched::spawn("com1", input::terminal, 0).expect("could not spawn the serial decoder");
+        }
 
         // After the scheduler exists, because the moment it is runnable the
         // timer can preempt into it.
@@ -260,17 +269,17 @@ fn run(machine: Machine) -> ! {
     {
         println!();
         console::set_color(Color::YELLOW);
-        match drivers::ps2::route() {
-            drivers::ps2::Route::None => {
-                println!("phase 9: no keyboard. Nothing to type into.")
-            }
-            _ => println!("phase 9 complete: there is a shell."),
+        let typeable = drivers::ps2::route() != drivers::ps2::Route::None
+            || drivers::serial::route() != drivers::serial::Route::None;
+        match typeable {
+            false => println!("phase 10: no way in. Nothing to type at."),
+            true => println!("phase 10 complete: programs start, and end."),
         }
         console::set_color(Color::WHITE);
 
         // The reader. Only here: under `--features selftest` it would race the
         // suite for the console and interleave keystrokes with results.
-        if drivers::ps2::route() != drivers::ps2::Route::None {
+        if typeable {
             sched::spawn("xsh", shell::xsh, machine as *const Machine as u64)
                 .expect("could not spawn the shell");
         }
