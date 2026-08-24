@@ -48,6 +48,59 @@ impl Console {
     pub fn has_serial(&self) -> bool {
         self.serial.is_some()
     }
+
+    /// Where the framebuffer's cursor is, as `(column, row)`.
+    ///
+    /// See [`Framebuffer::cursor`]: for the tests, and only for them.
+    #[cfg(feature = "selftest")]
+    pub fn cursor(&self) -> Option<(usize, usize)> {
+        self.framebuffer.as_ref().map(Framebuffer::cursor)
+    }
+
+    /// Move the cursor one cell left without erasing.
+    ///
+    /// The other half of what a redraw needs. A terminal moves on a bare `\x08`
+    /// and erases nothing, which is exactly the behaviour wanted here -- so the
+    /// serial side is the one byte, and only the framebuffer needs telling.
+    pub fn move_left(&mut self) {
+        if let Some(serial) = &mut self.serial {
+            let _ = serial.write_str("\x08");
+        }
+        if let Some(fb) = &mut self.framebuffer {
+            fb.move_left();
+        }
+    }
+
+    /// Erase the character before the cursor, on both consoles.
+    ///
+    /// One method rather than a byte through `write_str`, because the two halves
+    /// need different bytes to mean the same thing. The framebuffer moves its
+    /// own cursor and repaints the cell; a terminal on the other end of the
+    /// serial line needs `BS space BS` -- the bare backspace only moves, so
+    /// without the middle two bytes the character stays on screen while the
+    /// cursor sits on top of it.
+    pub fn backspace(&mut self) {
+        if let Some(serial) = &mut self.serial {
+            let _ = serial.write_str("\x08 \x08");
+        }
+        if let Some(fb) = &mut self.framebuffer {
+            fb.backspace();
+        }
+    }
+
+    /// Blank the screen and put the cursor back at the top.
+    ///
+    /// The serial half gets the ANSI sequence for the same thing, because "the
+    /// framebuffer is now empty" has no meaning down a wire and a shell that
+    /// clears one of its two consoles is worse than one that clears neither.
+    pub fn clear(&mut self) {
+        if let Some(serial) = &mut self.serial {
+            let _ = serial.write_str("\x1b[2J\x1b[H");
+        }
+        if let Some(fb) = &mut self.framebuffer {
+            fb.clear();
+        }
+    }
 }
 
 impl Write for Console {
@@ -105,6 +158,26 @@ pub fn framebuffer_size() -> Option<(usize, usize)> {
 
 pub fn has_serial() -> bool {
     CONSOLE.lock().has_serial()
+}
+
+#[cfg(feature = "selftest")]
+pub fn cursor() -> Option<(usize, usize)> {
+    CONSOLE.lock().cursor()
+}
+
+/// Erase the character before the cursor. See [`Console::backspace`].
+pub fn backspace() {
+    CONSOLE.lock().backspace();
+}
+
+/// Move the cursor left without erasing. See [`Console::move_left`].
+pub fn move_left() {
+    CONSOLE.lock().move_left();
+}
+
+/// Blank the screen. See [`Console::clear`].
+pub fn clear() {
+    CONSOLE.lock().clear();
 }
 
 #[doc(hidden)]

@@ -25,6 +25,7 @@ mod console;
 mod drivers;
 mod fault;
 mod heap;
+mod initrd;
 mod input;
 mod layout;
 mod machine;
@@ -32,6 +33,7 @@ mod memory;
 mod process;
 mod report;
 mod sched;
+mod shell;
 #[cfg(feature = "selftest")]
 #[macro_use]
 mod selftest;
@@ -106,6 +108,17 @@ fn bring_up(boot_info: &'static BootInfo) -> Machine {
 
 /// Everything after, with no way to reach the handoff.
 fn run(machine: Machine) -> ! {
+    // Leaked, and not out of laziness. `run` never returns, so this value lives
+    // for the rest of the boot either way -- the leak changes nothing about its
+    // lifetime and everything about who can see it. A task is handed one `u64`
+    // by `sched::spawn`, and `mem` wants the memory map, which lives here and
+    // nowhere else.
+    //
+    // Deliberately still not a global. Phase 4's argument was that scope is the
+    // enforcement: what must not be reachable is the *handoff*, and this is the
+    // kernel's own copy of the parts worth keeping. A `&'static` handed to one
+    // task is a much smaller claim than a static anything can read.
+    let machine: &'static Machine = alloc::boxed::Box::leak(alloc::boxed::Box::new(machine));
     // Only now: until cr3 moved, the bootloader's page tables were both in this
     // memory and in use.
     let reclaimed = memory::reclaim(&machine.regions);
@@ -126,7 +139,7 @@ fn run(machine: Machine) -> ! {
     // Wants the heap: the tables are copied into `Vec`s rather than left as
     // pointers into firmware memory. Programs nothing -- it only answers
     // questions the next steps ask.
-    if let Err(error) = unsafe { acpi::init(&machine) } {
+    if let Err(error) = unsafe { acpi::init(machine) } {
         println!("  acpi: unreadable ({error:?}); the pit fallback will be used");
     }
 
@@ -157,7 +170,7 @@ fn run(machine: Machine) -> ! {
     // Before the `sti`, so that everything measured above survives on the wire
     // even if turning interrupts on is what kills the machine.
     report::boot(
-        &machine,
+        machine,
         reclaimed,
         handoff,
         back_buffer,
@@ -169,7 +182,7 @@ fn run(machine: Machine) -> ! {
     // them apart means the mappings can be inspected from ring 0 -- by the
     // pre-flight, by the report, and by the tests -- where a wrong answer is
     // still printable.
-    let init = load_init(&machine);
+    let init = load_init(machine);
     let placement = init.as_ref().map(process::Process::placement);
 
     // Only useful with something to run, and harmless without: turning
@@ -223,7 +236,7 @@ fn run(machine: Machine) -> ! {
     }
 
     #[cfg(feature = "selftest")]
-    selftest::run(&machine, placement);
+    selftest::run(machine, placement);
 
     #[cfg(not(feature = "selftest"))]
     {
@@ -231,16 +244,17 @@ fn run(machine: Machine) -> ! {
         console::set_color(Color::YELLOW);
         match drivers::ps2::route() {
             drivers::ps2::Route::None => {
-                println!("phase 8: no keyboard. Nothing to type into.")
+                println!("phase 9: no keyboard. Nothing to type into.")
             }
-            _ => println!("phase 8 complete: type, and it echoes."),
+            _ => println!("phase 9 complete: there is a shell."),
         }
         console::set_color(Color::WHITE);
 
         // The reader. Only here: under `--features selftest` it would race the
         // suite for the console and interleave keystrokes with results.
         if drivers::ps2::route() != drivers::ps2::Route::None {
-            sched::spawn("echo", input::echo, 0).expect("could not spawn the echo task");
+            sched::spawn("xsh", shell::xsh, machine as *const Machine as u64)
+                .expect("could not spawn the shell");
         }
 
         // Not `halt_forever`. The machine now idles rather than stopping: the
@@ -262,9 +276,17 @@ fn load_init(machine: &Machine) -> Option<process::Process> {
         return None;
     }
 
-    match process::Process::load(machine.initrd) {
+    // A bootloader from before phase 9 would hand over a bare ELF here, and
+    // `BOOT_VERSION` already refuses that pairing -- so reaching this with
+    // something that is not an archive means the file on the ESP is not one.
+    let Some(image) = initrd::find(machine.initrd, "xnuil-init") else {
+        println!("  init          no `xnuil-init` in the initramfs; no userspace this boot");
+        return None;
+    };
+
+    match process::Process::load(image) {
         Ok(process) => {
-            let (low, high) = process::Process::span(machine.initrd).unwrap_or((0, 0));
+            let (low, high) = process::Process::span(image).unwrap_or((0, 0));
             println!("  init          {low:#018x}..{high:#018x}");
             Some(process)
         }

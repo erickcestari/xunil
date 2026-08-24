@@ -78,6 +78,27 @@ pub fn copy_from_user(dst: &mut [u8], ptr: u64) -> Option<usize> {
     Some(copied)
 }
 
+/// Copy `src` to the user address `ptr`.
+///
+/// The mirror of [`copy_from_user`], and the mirroring is not a copy-paste: the
+/// exception-table entry has to move with the trust. There the covered
+/// instruction is the *load*, because the store is into a kernel buffer the
+/// caller owns; here it is the *store*, because the load is out of one. Cover
+/// the wrong one and the code looks identical, recovers from a fault that is a
+/// genuine kernel bug, and does not recover from the one it was written for.
+pub fn copy_to_user(ptr: u64, src: &[u8]) -> Option<usize> {
+    if !validate(ptr, src.len() as u64) {
+        REFUSED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+
+    let copied = unsafe { copy_out(ptr, src.as_ptr(), src.len()) };
+    if copied != src.len() {
+        FAULTED.fetch_add(1, Ordering::Relaxed);
+    }
+    Some(copied)
+}
+
 /// The loop the exception table covers. Returns bytes copied before any fault.
 ///
 /// # Safety
@@ -109,6 +130,49 @@ unsafe fn copy_in(dst: *mut u8, src: u64, len: usize) -> usize {
             // Resume at the loop exit, with `{i}` holding how far it got. The
             // count is the return value *and* the error signal, so nothing has
             // to be communicated out of the handler.
+            ".quad 3b",
+            ".popsection",
+
+            i = out(reg) copied,
+            len = in(reg) len,
+            src = in(reg) src,
+            dst = in(reg) dst,
+            byte = out(reg_byte) _,
+            options(nostack),
+        );
+    }
+    copied
+}
+
+/// As [`copy_in`], writing instead of reading.
+///
+/// # Safety
+/// `src` must be readable for `len` bytes. `dst` is not required to be
+/// anything -- that is the point.
+unsafe fn copy_out(dst: u64, src: *const u8, len: usize) -> usize {
+    let copied: usize;
+    unsafe {
+        core::arch::asm!(
+            "xor {i}, {i}",
+            "2:",
+            "cmp {i}, {len}",
+            "jae 3f",
+            "mov {byte}, byte ptr [{src} + {i}]",
+            // The store is the covered instruction here, and only the store.
+            // The load above is out of a kernel buffer this function was handed
+            // and cannot fault; covering it too would let a genuine kernel bug
+            // resume quietly.
+            "7:",
+            "mov byte ptr [{dst} + {i}], {byte}",
+            "8:",
+            "inc {i}",
+            "jmp 2b",
+            "3:",
+
+            ".pushsection .exception_table, \"a\"",
+            ".balign 8",
+            ".quad 7b",
+            ".quad 8b",
             ".quad 3b",
             ".popsection",
 

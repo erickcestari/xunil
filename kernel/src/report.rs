@@ -481,10 +481,29 @@ fn report_handoff(machine: &Machine) {
     println!("  rsdp          {:#018x}", machine.rsdp_addr);
     match machine.initrd.len() {
         0 => println!("  initrd        none"),
-        len => println!(
-            "  initrd        {:#018x} ({len} bytes)",
-            machine.initrd.as_ptr() as u64
-        ),
+        len => {
+            println!(
+                "  initrd        {:#018x} ({len} bytes){}",
+                machine.initrd.as_ptr() as u64,
+                if crate::initrd::is_archive(machine.initrd) {
+                    ""
+                } else {
+                    " -- not a ustar archive"
+                },
+            );
+            // Listed rather than counted. The kernel looks members up by name,
+            // so the names are the thing that can be wrong -- and a `tar` that
+            // stored `target/x86_64-unknown-none/release/xnuil-init` instead of
+            // `xnuil-init` produces an archive that parses perfectly and
+            // contains nothing the kernel can find.
+            for entry in crate::initrd::entries(machine.initrd) {
+                println!(
+                    "                {:<16} {:>9}",
+                    entry.name,
+                    human_size(entry.data.len() as u64),
+                );
+            }
+        }
     }
     println!("  system table  {:#018x}", machine.uefi_system_table);
 

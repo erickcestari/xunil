@@ -102,28 +102,6 @@ pub fn pending() -> usize {
     KEYS.lock().len
 }
 
-/// Print what is typed, forever.
-///
-/// The one thing that makes the phase visible without a self-test, and the
-/// simplest possible reader: block, print, block. Phase 9 replaces it with a
-/// line editor, which is the same loop with a buffer and a notion of what
-/// Backspace means.
-///
-/// Not spawned under `--features selftest`: it would race the suite for the
-/// console, and interleaving keystrokes with test results makes both unreadable.
-#[cfg(not(feature = "selftest"))]
-pub extern "C" fn echo(_: u64) {
-    loop {
-        match read() {
-            Key::Char(character) => crate::print!("{character}"),
-            Key::Enter => crate::println!(),
-            // Named rather than printed, because the point of the enum is that
-            // these are not characters and phase 9 has to tell them apart.
-            other => crate::print!("<{other:?}>"),
-        }
-    }
-}
-
 /// The decoder task: sleep, decode what arrived, sleep again.
 pub extern "C" fn decoder(_: u64) {
     let mut state = Decoder::new();

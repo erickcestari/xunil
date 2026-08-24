@@ -14,6 +14,8 @@ boot_target   := "x86_64-unknown-uefi"
 kernel_elf    := "target/" + kernel_target + "/release/xnuil"
 boot_efi      := "target/" + boot_target + "/release/xnuil-boot.efi"
 init_elf      := "target/" + kernel_target + "/release/xnuil-init"
+xsh_elf       := "target/" + kernel_target + "/release/xsh"
+initrd        := "build/initrd.tar"
 
 # The ring-3 program is built for the same target as the kernel, which is the
 # problem: `.cargo/config.toml` puts `-Tkernel/linker.ld` on everything built
@@ -75,12 +77,25 @@ user:
 
 build: boot kernel user
 
+# Pack the ring-3 programs into a ustar archive.
+#
+# `--transform` strips the directories so members are named `init` and `xsh`
+# rather than by where cargo happened to put them -- the kernel looks them up by
+# name and should not know about `target/`.
+#
+# Deterministic on purpose: the same binaries produce the same archive, so a
+# rebuild that changes nothing changes nothing on the ESP.
+initrd: user
+    mkdir -p build
+    tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime=@0 \
+        --transform='s|.*/||' -cf {{initrd}} {{init_elf}} {{xsh_elf}}
+
 # Stage the EFI system partition and a writable copy of the OVMF variable store.
-esp: build
+esp: build initrd
     mkdir -p build/esp/EFI/BOOT build/esp/xnuil
     cp {{boot_efi}}   build/esp/EFI/BOOT/BOOTX64.EFI
     cp {{kernel_elf}} build/esp/xnuil/kernel.elf
-    cp {{init_elf}}   build/esp/xnuil/init.elf
+    cp {{initrd}}     build/esp/xnuil/initrd.tar
     test -f build/OVMF_VARS.fd || cp {{ovmf_vars}} build/OVMF_VARS.fd
 
 # Boot under software emulation. Slower than KVM, but `-d` tracing works here.
@@ -105,7 +120,7 @@ debug mem="512M": esp
 # odd exit statuses: (code << 1) | 1, so 0x10 becomes 33.
 #
 # Run the kernel self-tests headless and exit with a real status.
-test mem="512M": boot user
+test mem="512M": boot initrd
     #!/usr/bin/env bash
     set -uo pipefail
     # `|| exit 1`, and not `set -e`: the qemu line below exits non-zero on
@@ -117,7 +132,7 @@ test mem="512M": boot user
     mkdir -p build/esp/EFI/BOOT build/esp/xnuil
     cp {{boot_efi}}   build/esp/EFI/BOOT/BOOTX64.EFI
     cp {{kernel_elf}} build/esp/xnuil/kernel.elf
-    cp {{init_elf}}   build/esp/xnuil/init.elf
+    cp {{initrd}}     build/esp/xnuil/initrd.tar
     test -f build/OVMF_VARS.fd || cp {{ovmf_vars}} build/OVMF_VARS.fd
     # stdin is /dev/null on purpose. `timeout` runs its child in a NEW process
     # group, so from an interactive shell qemu ends up in a background group;
@@ -138,7 +153,7 @@ test mem="512M": boot user
 # `just test` with a broken fallback is exactly what the fallback exists to
 # prevent, and it is the path a machine in the field takes when the APIC is the
 # thing that is wrong.
-test-pit mem="512M": boot user
+test-pit mem="512M": boot initrd
     #!/usr/bin/env bash
     set -uo pipefail
     # `|| exit 1`, and not `set -e`: the qemu line below exits non-zero on
@@ -150,7 +165,7 @@ test-pit mem="512M": boot user
     mkdir -p build/esp/EFI/BOOT build/esp/xnuil
     cp {{boot_efi}}   build/esp/EFI/BOOT/BOOTX64.EFI
     cp {{kernel_elf}} build/esp/xnuil/kernel.elf
-    cp {{init_elf}}   build/esp/xnuil/init.elf
+    cp {{initrd}}     build/esp/xnuil/initrd.tar
     test -f build/OVMF_VARS.fd || cp {{ovmf_vars}} build/OVMF_VARS.fd
     timeout 120 {{qemu_pit}} -m {{mem}} < /dev/null
     status=$?
@@ -179,6 +194,8 @@ info: build
     readelf -hlW {{kernel_elf}} | grep -E 'Type:|Entry point|LOAD'
     @echo '--- init ---'
     readelf -hlW {{init_elf}} | grep -E 'Type:|Entry point|LOAD'
+    @echo '--- xsh ---'
+    readelf -hlW {{xsh_elf}} | grep -E 'Type:|Entry point|LOAD'
     @echo '--- bootloader ---'
     objdump -f {{boot_efi}}
     @echo '--- dependencies ---'
@@ -207,7 +224,7 @@ img: esp
     mmd  -i build/xnuil.img ::/EFI ::/EFI/BOOT ::/xnuil
     mcopy -i build/xnuil.img build/esp/EFI/BOOT/BOOTX64.EFI ::/EFI/BOOT/
     mcopy -i build/xnuil.img build/esp/xnuil/kernel.elf     ::/xnuil/
-    mcopy -i build/xnuil.img build/esp/xnuil/init.elf       ::/xnuil/
+    mcopy -i build/xnuil.img build/esp/xnuil/initrd.tar     ::/xnuil/
     @echo 'wrote build/xnuil.img'
 
 clean:

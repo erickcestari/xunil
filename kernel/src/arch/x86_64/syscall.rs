@@ -51,6 +51,17 @@ pub const SYS_EXIT: u64 = 2;
 pub const SYS_YIELD: u64 = 3;
 pub const SYS_UPTIME: u64 = 4;
 pub const SYS_REPORT: u64 = 5;
+/// Wait for a key and return it encoded. See `xnuil_shell::Key::encode`.
+pub const SYS_READ: u64 = 6;
+/// One record about the machine, written into a caller-supplied buffer.
+pub const SYS_INFO: u64 = 7;
+/// Eight bytes at an address, if ring 3 is allowed to have them.
+pub const SYS_PEEK: u64 = 8;
+
+/// What kind of record `SYS_INFO` should write.
+pub const INFO_MEMORY: u64 = 0;
+pub const INFO_TASK: u64 = 1;
+pub const INFO_CLOCK: u64 = 2;
 
 /// Returned for a number nothing implements. `-1` as a `u64`, which is what a
 /// C-shaped userspace expects to test for.
@@ -257,6 +268,15 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
             report(frame.rdi, frame.rsi);
             0
         }
+        // One key per call, rather than a buffer. A keypress is a human-speed
+        // event and the shell wants them one at a time anyway, so a buffer
+        // would be a `copy_to_user` and a length check bought with nothing.
+        SYS_READ => crate::input::read().encode() as u64,
+        // The fourth argument is in `r10`, not `rcx`. The ABI has said so since
+        // phase 7 -- `syscall` destroys `rcx` -- and this is the first call with
+        // enough arguments to find out.
+        SYS_INFO => info(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_PEEK => peek(frame.rdi),
         _ => ENOSYS,
     };
 }
@@ -288,6 +308,81 @@ fn write(ptr: u64, len: u64) -> u64 {
         crate::print!("{}", if printable { byte as char } else { '.' });
     }
     copied as u64
+}
+
+/// Write one record about the machine into a user buffer.
+///
+/// Returns how many bytes it wrote, or `ENOSYS` for a kind that does not exist
+/// and `EFAULT` for a buffer that is not ring 3's to write to.
+///
+/// The reason `mem` and `ps` are the same code in both shells. Without it the
+/// ring-3 one would be a reduced shell, and the interesting claim -- that the
+/// same program does the same thing at either privilege level, reaching the
+/// machine differently -- would not be true.
+fn info(kind: u64, index: u64, ptr: u64, len: u64) -> u64 {
+    use xnuil_shell::{ClockInfo, MemoryInfo, TaskInfo};
+
+    fn write<T>(record: &T, ptr: u64, len: u64) -> u64 {
+        let bytes = unsafe {
+            core::slice::from_raw_parts((record as *const T).cast::<u8>(), size_of::<T>())
+        };
+        if (len as usize) < bytes.len() {
+            return EFAULT;
+        }
+        match crate::uaccess::copy_to_user(ptr, bytes) {
+            Some(written) if written == bytes.len() => written as u64,
+            _ => EFAULT,
+        }
+    }
+
+    match kind {
+        INFO_MEMORY => {
+            let frames = crate::memory::stats();
+            let (used, size, live) = crate::heap::stats();
+            write(
+                &MemoryInfo {
+                    frames_total: frames.total as u64,
+                    frames_free: frames.free as u64,
+                    heap_used: used as u64,
+                    heap_size: size as u64,
+                    heap_live: live as u64,
+                    page_tables: crate::memory::table_frames() as u64,
+                },
+                ptr,
+                len,
+            )
+        }
+        INFO_TASK => match crate::shell::task_info(index as usize) {
+            Some(task) => write::<TaskInfo>(&task, ptr, len),
+            // Past the end of the table, which is how a caller finds the end.
+            None => 0,
+        },
+        INFO_CLOCK => write(
+            &ClockInfo {
+                uptime_us: time::uptime().as_micros() as u64,
+                ticks: time::ticks(),
+                source: crate::shell::clock_source(),
+            },
+            ptr,
+            len,
+        ),
+        _ => ENOSYS,
+    }
+}
+
+/// Eight bytes at `address`, if they are ring 3's to read.
+///
+/// Everything this needs was built in phase 7. `copy_from_user` validates
+/// against the user half and recovers through the exception table, so a kernel
+/// address is refused by arithmetic and an unmapped user address returns short
+/// -- and the shell survives either. The kernel-mode shell reading the same
+/// address successfully is the whole demonstration.
+fn peek(address: u64) -> u64 {
+    let mut bytes = [0u8; 8];
+    match crate::uaccess::copy_from_user(&mut bytes, address) {
+        Some(8) => u64::from_le_bytes(bytes),
+        _ => EFAULT,
+    }
 }
 
 /// A number ring 3 wanted the kernel to see.

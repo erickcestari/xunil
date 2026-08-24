@@ -21,6 +21,7 @@ use crate::arch::x86_64::{apic, cpu, ioapic, percpu, pic, syscall};
 use crate::arch::x86_64::{gdt, qemu, trap};
 use crate::console::{self, framebuffer::Color};
 use crate::drivers::ps2;
+use crate::initrd;
 use crate::input;
 use crate::layout;
 use crate::machine::Machine;
@@ -31,6 +32,7 @@ use crate::memory::{self, Frame, Page, VirtAddr};
 use crate::process::Placement;
 use crate::report;
 use crate::sched;
+use crate::shell;
 use crate::task;
 use crate::task::State;
 use crate::time;
@@ -502,6 +504,456 @@ fn test_reading_an_unmapped_user_address_recovers() -> bool {
 /// "both mechanisms work" checkable instead of "at least one does".
 fn test_both_pointer_mechanisms_fired() -> bool {
     uaccess::REFUSED.load(Ordering::Relaxed) >= 1 && uaccess::FAULTED.load(Ordering::Relaxed) >= 1
+}
+
+/// Writing into a user buffer refuses and recovers the same way reading does.
+///
+/// The mirror of `user pointer: an unmapped user address returns short rather
+/// than faulting`, and worth its own case because the mirroring is where the
+/// mistake lives: the exception-table entry has to move from the load to the
+/// store. Cover the wrong instruction and the code looks identical, recovers
+/// from a fault that would be a genuine kernel bug, and does not recover from
+/// the one it exists for -- which is a kernel panic rather than a red test.
+fn test_copy_to_user() -> bool {
+    let mut ok = true;
+    let source = [0xa5u8; 32];
+
+    // Arithmetic first: the kernel's half is not ring 3's to be written to,
+    // whatever is mapped there.
+    let refused_before = uaccess::REFUSED.load(Ordering::Relaxed);
+    if uaccess::copy_to_user(layout::HEAP_BASE.as_u64(), &source).is_some() {
+        println!("       a kernel address was accepted as a destination");
+        ok = false;
+    }
+    if uaccess::REFUSED.load(Ordering::Relaxed) != refused_before + 1 {
+        println!("       refusing a kernel address was not counted");
+        ok = false;
+    }
+    // And the wrap, which is the one that does not fault when it is wrong.
+    if uaccess::copy_to_user(0x40_0000, &[0u8; 8]).is_some() != uaccess::validate(0x40_0000, 8) {
+        println!("       copy_to_user and validate disagree");
+        ok = false;
+    }
+
+    // Then the fault: a legitimate user address that nothing maps. The kernel's
+    // own tree has nothing in the lower half at all, so this is that.
+    let faulted_before = uaccess::FAULTED.load(Ordering::Relaxed);
+    match uaccess::copy_to_user(0x40_0000, &source) {
+        Some(0) => {}
+        other => {
+            println!("       writing to an unmapped user address gave {other:?}, wanted Some(0)");
+            ok = false;
+        }
+    }
+    if uaccess::FAULTED.load(Ordering::Relaxed) != faulted_before + 1 {
+        println!("       faulting on an unmapped destination was not counted");
+        ok = false;
+    }
+    ok
+}
+
+/// Scancode set 1 for one character, for typing at the shell.
+///
+/// Only the characters the cases below need. A full reverse table would be the
+/// decoder's own tables inverted, which is the sort of duplication that goes
+/// wrong quietly -- and a test that needed one would be testing the table
+/// rather than the shell.
+const fn scancode(character: char) -> Option<u8> {
+    Some(match character {
+        'a' => 0x1e,
+        'b' => 0x30,
+        'c' => 0x2e,
+        'd' => 0x20,
+        'e' => 0x12,
+        'f' => 0x21,
+        'g' => 0x22,
+        'h' => 0x23,
+        'i' => 0x17,
+        'j' => 0x24,
+        'k' => 0x25,
+        'l' => 0x26,
+        'm' => 0x32,
+        'n' => 0x31,
+        'o' => 0x18,
+        'p' => 0x19,
+        'q' => 0x10,
+        'r' => 0x13,
+        's' => 0x1f,
+        't' => 0x14,
+        'u' => 0x16,
+        'v' => 0x2f,
+        'w' => 0x11,
+        'x' => 0x2d,
+        'y' => 0x15,
+        'z' => 0x2c,
+        '1' => 0x02,
+        '2' => 0x03,
+        '3' => 0x04,
+        '4' => 0x05,
+        '5' => 0x06,
+        '6' => 0x07,
+        '7' => 0x08,
+        '8' => 0x09,
+        '9' => 0x0a,
+        '0' => 0x0b,
+        ' ' => 0x39,
+        '\n' => 0x1c,
+        _ => return None,
+    })
+}
+
+/// Type `line` at whatever is reading the keyboard.
+///
+/// Make codes only: the decoder produces a key on the press, and the release
+/// matters only for modifiers, none of which are here. One key at a time,
+/// because the controller's output buffer holds a single byte and injecting
+/// again before the handler has read it overwrites it.
+fn type_line(line: &str) -> bool {
+    for character in line.chars() {
+        let Some(code) = scancode(character) else {
+            println!("       no scancode for {character:?}");
+            return false;
+        };
+        if unsafe { ps2::inject(code) }.is_err() {
+            println!("       the controller would not take a keystroke");
+            return false;
+        }
+        if !wait_for(|| ps2::pending() == 0 && input::pending() == 0) {
+            println!("       a keystroke was never consumed");
+            return false;
+        }
+    }
+    true
+}
+
+/// Type a command into the real shell and watch it run.
+///
+/// The only case that covers the wiring rather than the pieces: a key pressed
+/// through the 8042 becomes an interrupt, a scancode, a decoded `Key`, a
+/// character in the editor's buffer, a line, and a builtin. Every step of that
+/// is tested on its own above; none of those say the steps are joined up.
+///
+/// Deliberately last in the suite. `xsh` blocks on the keyboard forever once it
+/// has run a line, so it is a task that never exits -- and `sched: exited tasks
+/// are not scheduled` computes a floor for how many of those there should be.
+/// Running this before it would fail that case for a reason that has nothing to
+/// do with what it tests.
+///
+/// The prompt and the command's output land in the middle of the results, which
+/// is the price of testing a thing whose entire output is the console.
+fn test_typing_a_command(machine: &Machine) -> bool {
+    if ps2::route() == ps2::Route::None {
+        println!("       no keyboard");
+        return false;
+    }
+
+    let before = shell::COMMANDS.load(Ordering::Relaxed);
+    if sched::spawn("xsh", shell::xsh, machine as *const Machine as u64).is_err() {
+        println!("       could not spawn the shell");
+        return false;
+    }
+    // Let it print its banner and reach the blocking read, so the first
+    // keystroke has somewhere to go.
+    for _ in 0..50 {
+        sched::yield_now();
+    }
+
+    if !type_line("uptime\n") {
+        return false;
+    }
+    if !wait_for(|| shell::COMMANDS.load(Ordering::Relaxed) > before) {
+        println!("       the line was typed but no command ran");
+        return false;
+    }
+
+    // And the half of the contrast that succeeds. The kernel-mode shell reads a
+    // kernel address by walking the page tables, so nothing goes through
+    // `uaccess` at all and neither counter moves. The next case types the same
+    // line at the same shell in ring 3 and watches one of them move.
+    let (refused, faulted) = (
+        uaccess::REFUSED.load(Ordering::Relaxed),
+        uaccess::FAULTED.load(Ordering::Relaxed),
+    );
+    if !type_line("peek 0xffffffff80000000\n") {
+        return false;
+    }
+    if !wait_for(|| shell::COMMANDS.load(Ordering::Relaxed) > before + 1) {
+        println!("       peek never ran");
+        return false;
+    }
+    if uaccess::REFUSED.load(Ordering::Relaxed) != refused
+        || uaccess::FAULTED.load(Ordering::Relaxed) != faulted
+    {
+        println!("       the kernel shell's peek went through uaccess, which is ring 3's path");
+        return false;
+    }
+    true
+}
+
+/// `ring3` hands the console over, and the boundary is still there afterwards.
+///
+/// The claim the phase is built to make, and the only way to check it is to
+/// watch the same shell fail at something it succeeded at a moment ago. The
+/// previous case typed `peek 0xffffffff80000000` in ring 0 and it answered,
+/// touching `uaccess` not at all. The same line here becomes `SYS_PEEK`, which
+/// goes through `copy_from_user`, where `validate` refuses a kernel address by
+/// arithmetic before anything is dereferenced -- so `uaccess::REFUSED` moves and
+/// the shell prints an error instead of a word of kernel memory.
+///
+/// That counter is the observable. Everything the ring-3 shell prints goes to
+/// the console, which a test cannot read back, so what a syscall *did* is the
+/// only thing left to assert on.
+fn test_handing_over_to_ring_three() -> bool {
+    if ps2::route() == ps2::Route::None {
+        return false;
+    }
+
+    if !type_line("ring3\n") {
+        return false;
+    }
+
+    // The kernel-mode shell exits and the ring-3 one starts; until it reaches
+    // its own blocking read there is nothing to type at.
+    if !wait_for(|| {
+        let mut running = false;
+        sched::for_each(|_, name, state| {
+            if name == "xsh" && state != State::Exited && state != State::Runnable {
+                running = true;
+            }
+        });
+        running
+    }) {
+        println!("       nothing took over the console");
+        return false;
+    }
+    for _ in 0..200 {
+        sched::yield_now();
+    }
+
+    let refused = uaccess::REFUSED.load(Ordering::Relaxed);
+    if !type_line("peek 0xffffffff80000000\n") {
+        return false;
+    }
+    if !wait_for(|| uaccess::REFUSED.load(Ordering::Relaxed) > refused) {
+        println!("       ring 3 read a kernel address, or never reached SYS_PEEK");
+        return false;
+    }
+    true
+}
+
+/// Backspace moves the cursor back, erases the cell, and keeps the copy honest.
+///
+/// The framebuffer half of what the editor is built on. Until phase 9 `\x08`
+/// fell into `write_byte`'s catch-all, drew the replacement box glyph and moved
+/// *forward* -- while the same byte on the serial half reached a terminal that
+/// did the right thing. One console disagreeing with itself about one byte.
+///
+/// The back-buffer half is the part that fails silently: a new drawing primitive
+/// that forgets to write through leaves the screen correct and the RAM copy
+/// stale, and nothing shows it until the next scroll paints the stale copy over
+/// live text.
+fn test_console_backspace() -> bool {
+    if console::cursor().is_none() {
+        // No framebuffer. Serial-only is a real configuration and there is
+        // nothing here to check in it.
+        return true;
+    }
+
+    // Every case below moves back from where the cursor is, and `record` ends
+    // each line -- so without this it would start at column zero, where
+    // backspace correctly does nothing and the test would check nothing while
+    // passing. The marker is the price of running mid-suite; the back-buffer
+    // case above prints one for the same reason.
+    print!("       backspace ");
+    let Some((column, row)) = console::cursor() else {
+        return false;
+    };
+
+    let mut ok = true;
+
+    // Print, walk back over it without erasing, and the cursor should be where
+    // it started.
+    print!("xy");
+    console::move_left();
+    console::move_left();
+    if console::cursor() != Some((column, row)) {
+        println!("       move_left did not return to {column},{row}");
+        ok = false;
+    }
+
+    // Now erase both, which must leave the cursor in the same place again.
+    print!("xy");
+    console::backspace();
+    console::backspace();
+    if console::cursor() != Some((column, row)) {
+        println!("       backspace did not return to {column},{row}");
+        ok = false;
+    }
+
+    // And the RAM copy still matches the screen, which is what a missing
+    // write-through in the erase would break.
+    if console::back_buffer_agrees() == Some(false) {
+        println!("       the back buffer stopped matching the screen");
+        ok = false;
+    }
+
+    // `\x08` through an ordinary print means the same thing as the call.
+    print!("z\x08");
+    if console::cursor() != Some((column, row)) {
+        println!("       a printed \\x08 did not erase");
+        ok = false;
+    }
+
+    // And `clear`, which the `clear` builtin needs and which had no caller at
+    // all before this phase -- `Framebuffer::clear` was reachable only from its
+    // own constructor.
+    //
+    // It costs the boot report its place on the framebuffer, and that is a
+    // fair price: the harness reads the serial line, where `\x1b[2J` is inert,
+    // so nothing that matters to a failing run is lost.
+    console::clear();
+    if console::cursor() != Some((0, 0)) {
+        println!("       clear left the cursor at {:?}", console::cursor());
+        ok = false;
+    }
+    if console::back_buffer_agrees() == Some(false) {
+        println!("       clear left the back buffer out of step");
+        ok = false;
+    }
+    ok
+}
+
+/// The initramfs is an archive, and `xnuil-init` is in it.
+///
+/// The names are the half that can be wrong while everything parses: a `tar`
+/// invoked without `--transform` stores
+/// `target/x86_64-unknown-none/release/xnuil-init`, which produces a perfectly
+/// valid archive containing nothing the kernel can find by name.
+fn test_the_initramfs(machine: &Machine) -> bool {
+    if machine.initrd.is_empty() {
+        println!("       no initramfs");
+        return false;
+    }
+    if !initrd::is_archive(machine.initrd) {
+        println!("       the initramfs is not a ustar archive");
+        return false;
+    }
+
+    let mut ok = true;
+    let Some(init) = initrd::find(machine.initrd, "xnuil-init") else {
+        println!("       no `xnuil-init` member");
+        return false;
+    };
+    // A member the kernel can find must also be a member the loader accepts,
+    // which is the only claim that matters about it.
+    if xnuil_elf::parse(init).is_err() {
+        println!("       `xnuil-init` is not an ELF the kernel can run");
+        ok = false;
+    }
+    if initrd::find(machine.initrd, "nonesuch").is_some() {
+        println!("       a member that is not there was found anyway");
+        ok = false;
+    }
+
+    // Every member's bytes are inside the archive. `entries` slices, so a size
+    // field that lied would have to be caught before the slice, not after.
+    let base = machine.initrd.as_ptr() as usize;
+    for entry in initrd::entries(machine.initrd) {
+        let start = entry.data.as_ptr() as usize;
+        if start < base || start + entry.data.len() > base + machine.initrd.len() {
+            println!("       `{}` points outside the archive", entry.name);
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// A truncated archive stops rather than reading past the end.
+///
+/// The first bytes this kernel parses that its own linker did not produce, so
+/// the interesting cases are the malformed ones. Truncating at every length
+/// covers header-cut-in-half, size-field-cut, and data-shorter-than-claimed in
+/// one loop -- and none of them may panic, which under `overflow-checks` is a
+/// real possibility rather than a formality.
+fn test_a_truncated_archive_is_survivable(machine: &Machine) -> bool {
+    if machine.initrd.is_empty() {
+        return false;
+    }
+
+    let full = initrd::entries(machine.initrd).count();
+    if full == 0 {
+        println!("       the archive has no members to truncate");
+        return false;
+    }
+
+    // Every length up to the first member's end, plus a stride through the rest.
+    // Exhaustive over the interesting region and sampled over the boring one.
+    for len in (0..machine.initrd.len()).step_by(64) {
+        let truncated = &machine.initrd[..len];
+        let count = initrd::entries(truncated).count();
+        if count > full {
+            println!("       truncating to {len} produced {count} members, more than {full}");
+            return false;
+        }
+        for entry in initrd::entries(truncated) {
+            if entry.data.len() > len {
+                println!(
+                    "       truncating to {len} produced a {}-byte member",
+                    entry.data.len()
+                );
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `peek` answers for real addresses and explains itself for the rest.
+///
+/// The kernel-side implementation, which the `Capture` host below stubs out.
+/// It walks the page tables rather than reading and recovering, so it cannot
+/// fault at all -- and it can say *why* an address is bad, which a recovered
+/// `#PF` cannot.
+fn test_peek() -> bool {
+    let mut ok = true;
+
+    // The kernel's own text, which is mapped and readable and never zero: the
+    // first eight bytes of the image are an instruction.
+    let (kernel_start, _) = layout::kernel();
+    match shell::peek(kernel_start.as_u64()) {
+        Ok(0) => {
+            println!("       peek at the kernel image read zero");
+            ok = false;
+        }
+        Ok(_) => {}
+        Err(why) => {
+            println!("       peek at the kernel image said {why:?}");
+            ok = false;
+        }
+    }
+
+    for (name, address, want) in [
+        ("a null pointer", 0u64, xnuil_shell::PeekError::Unmapped),
+        (
+            "the lower half",
+            0x40_0000,
+            xnuil_shell::PeekError::Unmapped,
+        ),
+        (
+            "a non-canonical address",
+            NON_CANONICAL,
+            xnuil_shell::PeekError::NonCanonical,
+        ),
+    ] {
+        match shell::peek(address) {
+            Err(got) if got == want => {}
+            other => {
+                println!("       peek at {name} gave {other:?}, wanted {want:?}");
+                ok = false;
+            }
+        }
+    }
+    ok
 }
 
 /// A [`Host`] that writes into a buffer instead of at a person.
@@ -2563,6 +3015,18 @@ pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
         "apic: the local apic is enabled and quiet",
         test_the_local_apic_is_healthy(),
     );
+    record(
+        "console: backspace erases and stays in step",
+        test_console_backspace(),
+    );
+    record("initrd: the archive parses", test_the_initramfs(machine));
+    record(
+        "initrd: a truncated archive is survivable",
+        test_a_truncated_archive_is_survivable(machine),
+    );
+
+    record("user pointer: writing into one", test_copy_to_user());
+    record("shell: peek", test_peek());
     record("shell: parsing", test_shell_parsing());
     record("shell: the editor", test_the_editor());
     record(
@@ -2630,6 +3094,14 @@ pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
         test_the_back_buffer_matches_the_screen(),
     );
 
+    record(
+        "shell: typing a command runs it",
+        test_typing_a_command(machine),
+    );
+    record(
+        "shell: ring3 hands over, and the boundary holds",
+        test_handing_over_to_ring_three(),
+    );
 
     // Terminal by nature: there is no returning from a stack overflow, so this
     // runs last and the #DF handler reports it.

@@ -8,4 +8,12 @@ license.workspace = true
 name = "xnuil-init"
 path = "src/main.rs"
 
+# The same shell as the kernel's, linked into a ring-3 program. Both binaries
+# live in one package so they share `sys.rs` -- two packages would mean a third
+# crate for six syscall wrappers.
+[[bin]]
+name = "xsh"
+path = "src/xsh.rs"
+
 [dependencies]
+xnuil-shell = { path = "../shell" }

@@ -35,7 +35,10 @@ use uefi::{Handle, Status, ascii_to_ucs2};
 
 /// Where the kernel lives on the ESP. Matches what the justfile stages.
 const KERNEL_PATH: &str = "\\xnuil\\kernel.elf";
-const INIT_PATH: &str = "\\xnuil\\init.elf";
+/// The initramfs, a ustar archive the justfile packs. Phase 7 read one ELF
+/// here; the path is the only thing that changed, because `read_file` never
+/// cared what the bytes were.
+const INITRD_PATH: &str = "\\xnuil\\initrd.tar";
 
 /// Stack the kernel is entered on. It sits directly below the kernel image in
 /// virtual memory, with an unmapped guard page beneath it, so a stack overflow
@@ -134,7 +137,7 @@ fn boot(image: Handle, system_table: *mut SystemTable) -> Result<(), BootError> 
 
     let (framebuffer, fb_range) = probe_graphics(bs)?;
     let kernel = load_kernel(bs, device_handle)?;
-    let (initrd_ptr, initrd_len) = load_init(bs, device_handle)?;
+    let (initrd_ptr, initrd_len) = load_initrd(bs, device_handle)?;
 
     println!(
         "[boot] kernel phys {:#018x} virt {:#018x} size {:#x} entry {:#018x}",
@@ -355,17 +358,24 @@ fn load_kernel(bs: &BootServices, device: Handle) -> Result<elf::LoadedKernel, B
     Ok(elf::load(bs, image, MT_KERNEL_IMAGE)?)
 }
 
-/// Read the ring-3 program, if there is one.
+/// Read the initramfs, if there is one.
 ///
-/// Unlike the kernel, this is left exactly where it was read -- as an ELF image
-/// the kernel parses later, in memory labelled so `reclaim` leaves it alone.
+/// Unlike the kernel, this is left exactly where it was read, in memory labelled
+/// so `reclaim` leaves it alone -- the kernel parses the archive long after the
+/// bootloader is gone, and releasing a frame does not zero it.
+///
 /// Absence is reported and survivable: a kernel that refuses to boot without a
 /// shell is worse than one that says why it has none.
-fn load_init(bs: &BootServices, device: Handle) -> Result<(u64, u64), BootError> {
-    match read_file(bs, device, INIT_PATH, MT_INITRD)? {
+///
+/// One archive rather than a file each, and the reason is `handoff::classify`:
+/// adjacent regions of the same kind are coalesced, so several `MT_INITRD`
+/// allocations that happen to abut merge into one and the memory map stops
+/// being able to say where one file ends.
+fn load_initrd(bs: &BootServices, device: Handle) -> Result<(u64, u64), BootError> {
+    match read_file(bs, device, INITRD_PATH, MT_INITRD)? {
         Some(image) => Ok((image.as_ptr() as u64, image.len() as u64)),
         None => {
-            println!("[boot] no {INIT_PATH}; the kernel will run without userspace");
+            println!("[boot] no {INITRD_PATH}; the kernel will run without userspace");
             Ok((0, 0))
         }
     }

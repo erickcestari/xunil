@@ -25,7 +25,11 @@ pub const BOOT_MAGIC: u64 = 0x584e_5549_4c42_4f4f;
 ///    still reading; added `max_phys`, the span the bootloader actually mapped.
 /// 4: added `initrd_ptr` and `initrd_len`, the ring-3 program the bootloader
 ///    read off the ESP beside the kernel.
-pub const BOOT_VERSION: u32 = 4;
+/// 5: those two now describe a ustar archive rather than a bare ELF image. The
+///    fields did not move, which is exactly why this needs a bump -- a stale
+///    bootloader would hand a fresh kernel one program where it expects an
+///    archive, and the kernel would find no members and quietly run nothing.
+pub const BOOT_VERSION: u32 = 5;
 
 /// Base of the direct map: every physical address `p` is readable at
 /// `p + PHYSICAL_MEMORY_OFFSET` once we are on our own page tables.
@@ -67,12 +71,12 @@ pub struct BootInfo {
     pub rsdp_addr: u64,
     /// Physical address of the UEFI system table, kept for RuntimeServices.
     pub uefi_system_table: u64,
-    /// The ring-3 program, read off the ESP beside the kernel. A direct-map
-    /// pointer like everything else here, and zero when there was no such file.
+    /// The initramfs, read off the ESP beside the kernel. A direct-map pointer
+    /// like everything else here, and zero when there was no such file.
     ///
-    /// The kernel loads this into a process rather than executing it in place,
-    /// so the bytes are an ELF image and not a mapping. Phase 9 turns it into
-    /// an initramfs with more than one file behind the same two fields.
+    /// A ustar archive since phase 9; one bare ELF image before that. The kernel
+    /// loads members out of it into processes rather than executing anything in
+    /// place, so these are file bytes and not a mapping.
     pub initrd_ptr: u64,
     pub initrd_len: u64,
 

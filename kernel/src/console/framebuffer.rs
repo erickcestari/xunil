@@ -61,6 +61,62 @@ impl Framebuffer {
         (self.columns, self.rows)
     }
 
+    /// Where the next glyph will go, as `(column, row)`.
+    ///
+    /// Behind the test feature: nothing the shell does needs to know where the
+    /// cursor is -- the editor tracks its own position and the primitives move
+    /// relative to it. What needs it is the case that checks they moved.
+    ///
+    /// The counterpart to [`dimensions`](Self::dimensions), which answers about
+    /// the screen rather than the position. Nothing outside this file could ask
+    /// until now -- both fields are private, so the cursor was not merely
+    /// unexposed, it was unrepresentable.
+    #[cfg(feature = "selftest")]
+    pub const fn cursor(&self) -> (usize, usize) {
+        (self.column, self.row)
+    }
+
+    /// Erase the cell before the cursor and leave the cursor on it.
+    ///
+    /// Not "draw a space", which is what `print!(" ")` would do: that advances,
+    /// and a line editor needs the cursor to stay where the character was so the
+    /// next one lands there.
+    ///
+    /// Wraps to the end of the previous row rather than stopping at column
+    /// zero, because a line long enough to wrap is exactly when backspacing over
+    /// the wrap point happens, and stopping there would strand the cursor while
+    /// the buffer kept shrinking.
+    pub fn backspace(&mut self) {
+        if !self.move_left() {
+            return;
+        }
+        // `draw_glyph` paints every pixel of the cell, background included, so
+        // a space is a full erase rather than an overlay -- and it writes
+        // through to the back buffer, which is the part that must not be lost.
+        self.draw_glyph(b' ');
+    }
+
+    /// Step the cursor back one cell, erasing nothing.
+    ///
+    /// Returns whether it moved: at the top-left there is nowhere to go, and a
+    /// caller about to erase needs to know it should not.
+    ///
+    /// Wraps to the end of the previous row rather than stopping at column
+    /// zero, because a line long enough to wrap is exactly when backspacing over
+    /// the wrap point happens, and stopping there would strand the cursor while
+    /// the buffer kept shrinking.
+    pub fn move_left(&mut self) -> bool {
+        if self.column > 0 {
+            self.column -= 1;
+        } else if self.row > 0 {
+            self.row -= 1;
+            self.column = self.columns - 1;
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn encode(&self, color: Color) -> u32 {
         self.info.encode(color.0, color.1, color.2)
     }
@@ -202,6 +258,12 @@ impl Framebuffer {
         match byte {
             b'\n' => self.newline(),
             b'\r' => self.column = 0,
+            // Until phase 9 this fell into the catch-all below, drew the
+            // replacement box glyph, and moved the cursor *forward* -- while the
+            // same byte on the serial half of the console reached a terminal
+            // that did the right thing. One console disagreeing with itself
+            // about one byte is a thing to fix rather than to route around.
+            0x08 => self.backspace(),
             b'\t' => {
                 let next = (self.column + 8) & !7;
                 while self.column < next.min(self.columns) {

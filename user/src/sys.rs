@@ -4,12 +4,24 @@
 //! are destroyed by the instruction and must be listed as clobbered. The rest
 //! of the convention is the ordinary System V one, with the number in `rax`,
 //! which keeps this readable next to any reference on the subject.
+//
+// Both binaries compile this module and each uses a subset -- `init` never
+// reads the keyboard, `xsh` never reports to the self-tests -- so unused
+// wrappers are the normal state rather than a sign of rot.
+#![allow(dead_code)]
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
 pub const SYS_YIELD: u64 = 3;
 pub const SYS_UPTIME: u64 = 4;
 pub const SYS_REPORT: u64 = 5;
+pub const SYS_READ: u64 = 6;
+pub const SYS_INFO: u64 = 7;
+pub const SYS_PEEK: u64 = 8;
+
+pub const INFO_MEMORY: u64 = 0;
+pub const INFO_TASK: u64 = 1;
+pub const INFO_CLOCK: u64 = 2;
 
 /// What a `report` call is about. The kernel records these so the self-tests
 /// can assert on what ring 3 actually observed.
@@ -36,6 +48,57 @@ unsafe fn syscall3(number: u64, a: u64, b: u64, c: u64) -> i64 {
         );
     }
     result
+}
+
+/// Four arguments, and the fourth is in `r10`.
+///
+/// Not `rcx`, which is where the System V C ABI puts argument four: `syscall`
+/// destroys `rcx` and `r11` as part of the instruction, so the kernel's ABI
+/// substituted `r10` for it -- the same substitution Linux made for the same
+/// reason. It has been documented since phase 7 and this is the first call with
+/// enough arguments to have exercised it.
+///
+/// # Safety
+/// As [`syscall3`].
+unsafe fn syscall4(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+    let result: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") number => result,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            lateout("rcx") _,
+            lateout("r11") _,
+            clobber_abi("sysv64"),
+        );
+    }
+    result
+}
+
+/// Block until a key is pressed. Returns it encoded; see `Key::decode`.
+pub fn read() -> u32 {
+    unsafe { syscall3(SYS_READ, 0, 0, 0) as u32 }
+}
+
+/// Ask for one record about the machine. Returns bytes written, or negative.
+pub fn info(kind: u64, index: u64, out: &mut [u8]) -> i64 {
+    unsafe {
+        syscall4(
+            SYS_INFO,
+            kind,
+            index,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+        )
+    }
+}
+
+/// Eight bytes at `address`, or `-2` if they are not ours to read.
+pub fn peek(address: u64) -> i64 {
+    unsafe { syscall3(SYS_PEEK, address, 0, 0) }
 }
 
 pub fn write(bytes: &[u8]) -> i64 {
