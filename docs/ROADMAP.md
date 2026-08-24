@@ -770,3 +770,117 @@ hands over exactly once. Recycling ids would break `stack_owner`'s
 arithmetic-only guarantee, which the fault path depends on. `serial.rs` is still
 transmit-only, so `just run-headless` has no way in and the shell is keyboard-
 only. And the 8259's in-service register is still unread by `idle`.
+
+## Phase 10 — things end ✅
+
+Nine phases built a machine that starts things; nothing in it had ever stopped.
+Address spaces free themselves, exited tasks are reaped, stack slots come back,
+programs report how they finished, `run <program>` works from both shells, and
+the serial port receives. 86 self-tests, up from 79.
+
+```
+xnuil> mem
+  frames    130757 total, 124729 free, 6028 used (23.5 MiB)
+xnuil> run xnuil-init
+  ...
+  killed TaskId(7): #PF page fault at rip 0x00000000004000b6
+xnuil-init: killed by a fault
+xnuil> mem
+  frames    130757 total, 124729 free, 6028 used (23.5 MiB)
+```
+
+> **The loop bound is the safety property.** `for_process` copies the upper 256
+> PML4 entries by *value*, so every process points at the kernel's own PDPTs and
+> at everything under them: the direct map, the heap, this code. Freeing one slot
+> too far takes the kernel out from under every task including the one doing the
+> freeing, and it does not fault at the free. Changing `0..KERNEL_PML4_START` to
+> `0..ENTRIES` panics in the allocator with `double free of Frame(0x1da00000)`,
+> which is phase 2's assert earning its keep eight phases later.
+>
+> **`unmap` is not a teardown primitive.** It frees a page table only when it
+> empties and stops at the PDPT, so a tree taken apart a page at a time still
+> leaks one frame per 512 GiB region and its PML4 -- and it asserts `tables > 0`,
+> which is false for every space that did not build what it is dismantling.
+>
+> **`Drop` over an explicit call, because five error paths were already leaking.**
+> `process::load` and `Task::user` dropped whole trees on failure long before
+> anything reaped. An `owned` flag is what keeps `active()` -- which reads `cr3`
+> -- from dismantling the address space the CPU is standing in.
+>
+> **A slot is not an id.** `stack_owner` turned an address into a `TaskId` by
+> arithmetic with no lock, because the fault path may be reporting on whatever
+> holds the scheduler lock. Recycling ids keeps that one line long and makes a
+> fault dump, a backtrace and a `ps` name a task that has been replaced by a
+> different one wearing the same number. So arithmetic gets as far as the slot
+> and one relaxed load says who is in it. `MAX_TASKS` stops bounding spawns-ever.
+>
+> **The slot goes back after the unmap, never before.** A slot returned while its
+> stack is still mapped is a slot the next spawn maps *again*, over pages that
+> are already there.
+>
+> **Statuses go in a bounded ring, which is the zombie question answered by not
+> having zombies.** A status left on the task means the reaper cannot free it
+> until somebody collects, and nothing collects the ones nobody waited for -- so
+> they accumulate as corpses instead of as leaked frames, which is not an
+> improvement. Sixteen remembered exits, and the limit is real: a shell that
+> waits for the program it just started will never reach it.
+>
+> **`Fault` is a variant, not a reserved exit code**, because every code is a
+> real answer and picking one to mean "crashed" makes a program that exits with
+> it indistinguishable from a program that did.
+>
+> **`wake_all` in `exit` is one line the whole design rests on.** Without it the
+> reaper and every `wait_for_exit` are re-checked only when somebody presses a
+> key. Removing it turns `sched: exited tasks are not scheduled` red and *then*
+> hangs the suite, because `run` waits with no deadline -- which is right for a
+> shell, so the first red line is the only thing that locates it. Recorded rather
+> than fixed: a `wait_for_exit` that gave up would be wrong for every real caller.
+>
+> **`Scheduler.current` is an index**, so removing an entry moves it. That is the
+> structural reason nothing had ever been removed from that `Vec`.
+>
+> **The self-tests were already holding a dangling handle.** `Placement`'s doc
+> said "the process must not have been torn down" and nothing enforced it, which
+> cost nothing while nothing was torn down. The reaper made it a use-after-free,
+> because the case that used it runs *after* `wait_for_user` confirms the program
+> is dead. It carries the recorded answers now, from the same walk `preflight`
+> does. Weaker than a live walk, and the alternative is a case that cannot be
+> made sound.
+>
+> **`preflight` compared against `cr3`.** Its comment said "we are standing on
+> the kernel's tree, so this is the real one", true for a kernel task and quietly
+> false the moment a ring-3 shell asks the kernel to load something -- where it
+> compared two process trees against each other and passed for the wrong reason.
+>
+> **A phase-9 bug found on the way in.** `SYS_WRITE` replaced every byte outside
+> printable ASCII with a dot, so the ring-3 shell's own backspace and clear had
+> been printing dots since they were written. It is cosmetic, which is what made
+> it hard to test: the editor's buffer is correct either way, so the obvious
+> end-to-end assertion passes with the bug in place. What is left to observe is
+> the filter, so filtered bytes are counted.
+>
+> **A 16550 is not an 8042.** That device holds one byte and the rule is to read
+> exactly once; this one holds sixteen and raises one interrupt for the lot, so
+> the handler drains until the status register is clear. **The loop is untested
+> and known to be**: QEMU re-raises per byte, so a single-read handler passes the
+> burst case too. Confirmed by injecting it. The loop stays because the hardware
+> the datasheet describes needs it; on this emulator nothing can tell.
+>
+> **The UART's own loopback is the serial `inject`.** `init` has used it since
+> phase 0 to find out whether there is a chip at all, and it raises a real IRQ4
+> -- checked rather than assumed, because the plan had a weaker fallback ready.
+>
+> **`-serial mon:stdio`**, because the shell now reads that line and plain
+> `stdio` gives Ctrl-C to qemu. `Ctrl-A X` quits.
+>
+> **A hardcoded expectation went stale for the third time.** `pic:` checked its
+> mask against a written-down pair; it computes it from what actually came up
+> now, which is why it survived a phase that opened a third line. The task-count
+> floor learned the same lesson in phase 9 and needed it again here, twice.
+
+Wants: `wait_for_exit` has no deadline, so a bug that stops exits from being
+noticed hangs rather than reports. Nothing coalesces the reaper's work, so a
+program that spawns in a tight loop can outrun it and hit `NoSlot` while frames
+are still coming back. The exit ring is sixteen deep and silently forgets the
+seventeenth. And `Placement` is a snapshot now, so a case asserting on a live
+process tree is no longer possible to write.

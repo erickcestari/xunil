@@ -10,7 +10,7 @@ either binary links against.
 $ just run-kvm
 ```
 
-## What exists today (phase 9, the last one)
+## What exists today (phase 10)
 
 A UEFI application boots, loads the kernel off the ESP, and enters a higher-half
 kernel that then takes over completely: its own descriptor tables, its own frame
@@ -21,6 +21,9 @@ when it finishes booting it does not halt. It gives you a prompt:
 
 ```
 xsh. `help` for the commands.
+xnuil> run xnuil-init
+  ...
+xnuil-init: killed by a fault
 xnuil> uptime
   up 4.1s, 4118 ticks from the local apic timer
 xnuil> peek 0xffffffff80000000
@@ -284,15 +287,14 @@ directory through QEMU's `vvfat` driver instead.
 
 ## Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md). All ten phases are done, 0 through 9,
-and each one records what actually cost time rather than what the plan said —
-including the several occasions where injecting a bug on purpose found a
-different one.
+See [docs/ROADMAP.md](docs/ROADMAP.md). Eleven phases, 0 through 10, and each one
+records what actually cost time rather than what the plan said — including the
+several occasions where injecting a bug on purpose found a different one.
 
-What it does not have, written down at the end of that file: nothing is ever
-torn down, so tasks and processes leak their stacks and page tables; `MAX_TASKS`
-bounds total spawns rather than live ones; the serial port cannot receive, so the
-shell is keyboard-only.
+The obvious thing it does not have is a second CPU. Every lock in the tree rests
+on `IF` clear meaning mutual exclusion, which `kernel/src/sync.rs` says out loud:
+*"on one CPU those are the same statement, and the difference between them is the
+whole of SMP."*
 
 ## Third-party content
 

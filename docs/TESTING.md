@@ -563,6 +563,86 @@ and fails if the dispatcher answers "not a command", then runs one that is *not*
 listed so the check cannot pass vacuously. A shell's help is wrong when it is
 written twice, and this is what stops it being written twice.
 
+## The frame count is the only honest answer
+
+Phase 10's cases nearly all end the same way: take `memory::stats().free`, do the
+thing, take it again. A leak is a shortfall and a double free is a panic in the
+allocator, so one subtraction covers both directions and neither can be argued
+with.
+
+```rust
+let before = memory::stats().free;
+let first = shell::run_program_by_name("xnuil-init");
+let second = shell::run_program_by_name("xnuil-init");
+wait_for(|| memory::stats().free == before)
+```
+
+The `wait_for` is not decoration. `run_program_by_name` returns when the exit has
+been *collected*, and the reaper is a separate task that may not have run yet --
+so the count comes back a moment later. Yielding until it does means a reaper
+that never wakes fails on a deadline instead of hanging.
+
+Interactively it is the same check by hand, and it is worth doing once:
+
+```
+xnuil> mem
+  frames    130757 total, 124729 free, 6028 used (23.5 MiB)
+xnuil> run xnuil-init
+  ...
+xnuil-init: killed by a fault
+xnuil> mem
+  frames    130757 total, 124729 free, 6028 used (23.5 MiB)
+```
+
+## Typing at the shell over serial
+
+Since phase 10 the recipes use `-serial mon:stdio`, so the shell can be driven
+from a pipe. That makes an end-to-end check a shell script:
+
+```sh
+(sleep 16; printf 'mem\n'; sleep 3; printf 'run xnuil-init\n'; sleep 4;
+ printf 'mem\n'; sleep 3) | just run-headless
+```
+
+The sleeps are because the shell does not exist until the machine has booted,
+which under TCG is about fifteen seconds. Input sent earlier is read by nothing.
+
+`mon:stdio` also means **Ctrl-C reaches the guest** rather than killing QEMU, so
+`^C` abandons a line the way it does on the framebuffer. Quit with `Ctrl-A X`.
+
+## A test that cannot fail because the bug is cosmetic
+
+Phase 10 opened by fixing a phase-9 bug: `SYS_WRITE` replaced every byte outside
+printable ASCII with a dot, so the ring-3 shell's backspace printed `. .`.
+
+The obvious end-to-end case does not catch it. `Editor::feed(Key::Backspace)`
+removes the character from the buffer whatever the host prints, so the command
+line is correct, the command runs, and every assertion about *what happened*
+passes. I injected the old filter and watched the ring-3 case stay green.
+
+What was left to observe was the filter itself, so filtered bytes are counted and
+the case asserts the count did not move. The general shape: **when a bug only
+affects what is displayed, the assertion has to be on the thing doing the
+displaying**, because the outcome is identical either way.
+
+## Injecting into a UART
+
+`ps2::inject` presses a key with 8042 command `0xd2`. The serial equivalent is
+the UART's own loopback mode -- `MCR` bit 4 wires the transmitter to the
+receiver, which is the same trick `SerialPort::init` has used since phase 0 to
+find out whether there is a chip at all.
+
+It raises a real IRQ4, which was worth checking rather than assuming: the plan
+had a weaker fallback ready (a push straight into the byte ring, skipping the
+interrupt path) in case QEMU's 16550 did not.
+
+**One thing it cannot test.** A 16550 holds sixteen bytes and raises one
+interrupt for the lot, so the handler drains until the status register is clear.
+QEMU re-raises per byte, so a handler that reads exactly once passes the burst
+case too -- confirmed by injecting it. The loop is there because the datasheet
+says so, and on this emulator nothing can tell the difference. Recorded rather
+than papered over.
+
 ## Reading a backtrace
 
 Faults and panics print frame addresses, not symbols — resolving them in-kernel
