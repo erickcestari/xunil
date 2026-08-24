@@ -108,7 +108,12 @@ debug mem="512M": esp
 test mem="512M": boot user
     #!/usr/bin/env bash
     set -uo pipefail
-    cargo build -p xnuil --release --features selftest
+    # `|| exit 1`, and not `set -e`: the qemu line below exits non-zero on
+    # purpose and its status is read into `$?`, so `-e` would abort before the
+    # recipe could interpret it. Without either, a kernel that fails to compile
+    # leaves the *previous* binary on the ESP and the suite runs it -- and
+    # reports PASS for code that does not build.
+    cargo build -p xnuil --release --features selftest || exit 1
     mkdir -p build/esp/EFI/BOOT build/esp/xnuil
     cp {{boot_efi}}   build/esp/EFI/BOOT/BOOTX64.EFI
     cp {{kernel_elf}} build/esp/xnuil/kernel.elf
@@ -136,7 +141,12 @@ test mem="512M": boot user
 test-pit mem="512M": boot user
     #!/usr/bin/env bash
     set -uo pipefail
-    cargo build -p xnuil --release --features selftest
+    # `|| exit 1`, and not `set -e`: the qemu line below exits non-zero on
+    # purpose and its status is read into `$?`, so `-e` would abort before the
+    # recipe could interpret it. Without either, a kernel that fails to compile
+    # leaves the *previous* binary on the ESP and the suite runs it -- and
+    # reports PASS for code that does not build.
+    cargo build -p xnuil --release --features selftest || exit 1
     mkdir -p build/esp/EFI/BOOT build/esp/xnuil
     cp {{boot_efi}}   build/esp/EFI/BOOT/BOOTX64.EFI
     cp {{kernel_elf}} build/esp/xnuil/kernel.elf
