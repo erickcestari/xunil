@@ -372,6 +372,10 @@ pub fn tasks() {
         trap::KILLED.load(Ordering::Relaxed),
     );
     println!(
+        "  write filter  {} bytes a program wrote were not shown",
+        syscall::WRITE_FILTERED.load(Ordering::Relaxed),
+    );
+    println!(
         "  user pointers {} refused by range, {} faulted while reading",
         crate::uaccess::REFUSED.load(Ordering::Relaxed),
         crate::uaccess::FAULTED.load(Ordering::Relaxed),

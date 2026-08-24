@@ -598,6 +598,7 @@ const fn scancode(character: char) -> Option<u8> {
         '0' => 0x0b,
         ' ' => 0x39,
         '\n' => 0x1c,
+        '\x08' => 0x0e,
         _ => return None,
     })
 }
@@ -731,11 +732,28 @@ fn test_handing_over_to_ring_three() -> bool {
     }
 
     let refused = uaccess::REFUSED.load(Ordering::Relaxed);
-    if !type_line("peek 0xffffffff80000000\n") {
+    let filtered = syscall::WRITE_FILTERED.load(Ordering::Relaxed);
+    // With a typo backspaced out of it. Erasing in ring 3 goes through
+    // `SYS_WRITE`, whose filter replaced every unknown control byte with `.`
+    // until this phase -- so a broken backspace leaves the line reading
+    // `peeko. 0x…`, the dispatcher says "not a command", and nothing reaches
+    // the kernel. The counter below is what notices.
+    if !type_line("peeko\x08 0xffffffff80000000\n") {
         return false;
     }
     if !wait_for(|| uaccess::REFUSED.load(Ordering::Relaxed) > refused) {
         println!("       ring 3 read a kernel address, or never reached SYS_PEEK");
+        return false;
+    }
+
+    // The backspace above went through `SYS_WRITE` as `\x08 \x08`. Nothing in
+    // that is a byte the console cannot show, so nothing should have been
+    // replaced -- and if it was, the line still ran correctly and the only
+    // evidence is here. The editor's buffer is right either way; it is the
+    // screen that would be wrong, which is why a counter and not an outcome.
+    let dropped = syscall::WRITE_FILTERED.load(Ordering::Relaxed) - filtered;
+    if dropped != 0 {
+        println!("       {dropped} bytes of the ring-3 shell's output were replaced");
         return false;
     }
     true

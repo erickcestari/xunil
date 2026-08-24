@@ -71,7 +71,7 @@ impl Host for Syscalls {
     }
 
     fn clear(&mut self) {
-        let _ = sys::write(b"\x1b[2J\x1b[H");
+        let _ = sys::clear();
     }
 
     fn memory(&mut self) -> Option<MemoryInfo> {

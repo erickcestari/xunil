@@ -18,6 +18,7 @@ pub const SYS_REPORT: u64 = 5;
 pub const SYS_READ: u64 = 6;
 pub const SYS_INFO: u64 = 7;
 pub const SYS_PEEK: u64 = 8;
+pub const SYS_CLEAR: u64 = 9;
 
 pub const INFO_MEMORY: u64 = 0;
 pub const INFO_TASK: u64 = 1;
@@ -94,6 +95,11 @@ pub fn info(kind: u64, index: u64, out: &mut [u8]) -> i64 {
             out.len() as u64,
         )
     }
+}
+
+/// Blank the console. Not an escape sequence: see `SYS_CLEAR` in the kernel.
+pub fn clear() -> i64 {
+    unsafe { syscall3(SYS_CLEAR, 0, 0, 0) }
 }
 
 /// Eight bytes at `address`, or `-2` if they are not ours to read.

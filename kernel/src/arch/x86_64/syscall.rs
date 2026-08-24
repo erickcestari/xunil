@@ -57,6 +57,13 @@ pub const SYS_READ: u64 = 6;
 pub const SYS_INFO: u64 = 7;
 /// Eight bytes at an address, if ring 3 is allowed to have them.
 pub const SYS_PEEK: u64 = 8;
+/// Blank the console.
+///
+/// A call rather than an escape sequence, because the console is two devices
+/// and only one of them speaks ANSI. `console::clear` blanks the framebuffer
+/// *and* sends `\x1b[2J` down the wire; a program writing that sequence itself
+/// reaches the terminal and draws six literal characters on the screen.
+pub const SYS_CLEAR: u64 = 9;
 
 /// What kind of record `SYS_INFO` should write.
 pub const INFO_MEMORY: u64 = 0;
@@ -248,6 +255,14 @@ unsafe extern "C" fn entry() {
 pub static SYSCALLS: AtomicU64 = AtomicU64::new(0);
 pub static SYSCALLS_WITH_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes a program wrote that the console would not show.
+///
+/// The only way to see this filter working, or failing. What it replaces never
+/// reaches the screen, so a byte wrongly rejected is invisible in exactly the
+/// place you would look for it -- which is how the ring-3 shell's backspace
+/// spent a phase printing dots.
+pub static WRITE_FILTERED: AtomicU64 = AtomicU64::new(0);
+
 /// Called by the stub with the frame it just built. Writes the result to `rax`.
 extern "C" fn dispatch(frame: &mut TrapFrame) {
     SYSCALLS.fetch_add(1, Ordering::Relaxed);
@@ -277,6 +292,10 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
         // enough arguments to find out.
         SYS_INFO => info(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_PEEK => peek(frame.rdi),
+        SYS_CLEAR => {
+            crate::console::clear();
+            0
+        }
         _ => ENOSYS,
     };
 }
@@ -304,8 +323,21 @@ fn write(ptr: u64, len: u64) -> u64 {
     }
 
     for &byte in &buffer[..copied] {
-        let printable = matches!(byte, b'\n' | b'\t' | 0x20..=0x7e);
-        crate::print!("{}", if printable { byte as char } else { '.' });
+        // Printable, plus the three control characters the console itself
+        // understands. `\x08` is in the list because phase 9 taught the
+        // framebuffer what a backspace is, and the ring-3 shell's editor has
+        // been sending them into this filter and getting dots back ever since.
+        //
+        // `\x1b` is deliberately *not*. The console does not interpret escape
+        // sequences, so passing one through would put it on the serial terminal
+        // untouched and draw it literally on the framebuffer -- which is the
+        // whole reason this filter exists. A program that wants the screen
+        // blanked asks for that, through `SYS_CLEAR`.
+        let known = matches!(byte, b'\n' | b'\t' | 0x08 | 0x20..=0x7e);
+        if !known {
+            WRITE_FILTERED.fetch_add(1, Ordering::Relaxed);
+        }
+        crate::print!("{}", if known { byte as char } else { '.' });
     }
     copied as u64
 }
