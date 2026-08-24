@@ -644,11 +644,129 @@ does not read it, so the fallback path can still wedge the way the APIC path no
 longer does. Reaping exited tasks is now unblocked — the machinery phase 6 asked
 for exists — and still wants an `unmap_pages` that does not.
 
-## Phase 9 — the shell
+## Phase 9 — the shell ✅
 
-`xsh`, with a line editor and builtins (`help`, `mem`, `ps`, `uptime`, `clear`,
-`echo`, `peek`). Kernel-mode first, then a ring-3 ELF.
+`xsh`, with a line editor and the builtins the roadmap asked for, running
+first as a kernel task and then as a ring-3 ELF loaded out of a ustar initramfs.
+Typing `peek 0xffffffff80000000` at the first prompt answers with the kernel's
+own first instruction; the same line at the second says "not readable from
+here". 79 self-tests, up from 68.
 
-> The bootloader already knows how to read files off the ESP. Extend it to pass
-> an initramfs in `BootInfo` rather than inventing a second way to get bytes
-> into the kernel.
+The last phase, and the one where six comments left by earlier ones came due:
+the `Key` enum's shape, `input::echo`'s replacement, "the syscalls a shell
+needs", the initramfs behind the same two `BootInfo` fields, the duplicated
+syscall numbers, and `process.rs`'s "a program built somewhere else reaches this
+function too. Phase 9 makes that literally true."
+
+> **`just test` reported PASS for code that did not compile.** The recipe sets
+> `-uo pipefail` and not `-e`, so a failed `cargo build` did not stop it: the
+> `cp` copied the *previous* kernel to the ESP, qemu booted that, and the suite
+> ran. Every green run since the recipe was written was evidence about whatever
+> last compiled. Found by injecting a syntax error into a parser and watching 74
+> tests pass. `|| exit 1` rather than `set -e`, because the qemu line exits
+> non-zero on purpose and the recipe reads `$?` to interpret it.
+>
+> **One console disagreed with itself about one byte.** `write_byte` handled
+> `\n`, `\r` and `\t`, so `\x08` fell into the catch-all, drew the replacement
+> box glyph and moved the cursor *forward* -- while the same byte on the serial
+> half reached a terminal that did the right thing. And `column` was private with
+> no accessor, so the cursor was not merely unexposed, it was unrepresentable
+> from outside the file. The one piece of luck: `draw_glyph` paints background
+> pixels too, so a space was already a full erase.
+>
+> **Erasing and moving back are two primitives, not one.** After reprinting the
+> tail of an edited line the cursor walks back over characters that are still
+> there, and erasing on the way rubs out what it just drew. On serial they are
+> different byte sequences for the same reason -- a bare `\x08` moves and erases
+> nothing, so erasing needs `BS space BS`.
+>
+> **The two shells share a crate, which is the exception to the duplication
+> rule.** The rule says prefer a little duplication and wait for the third
+> occurrence; this is the second. It is the case the rule names, because what
+> would be duplicated is *knowledge* -- what Backspace does at column zero,
+> whether `0x` means hex -- rather than code that happens to look alike. Two
+> copies drift, and the drift is invisible until somebody types the case that
+> differs.
+>
+> **A `Host` trait made the shell testable without a shell.** Every builtin and
+> the whole editor run against a capture that writes into a buffer: no keyboard,
+> no console, no task, no ring 3. Which matters because none of the editor's
+> failures fault -- backspace at column zero, insert at the end of a full buffer,
+> delete with nothing to the right -- the line just comes out different, and that
+> is a thing to assert on rather than to look at.
+>
+> **`help` is a table the dispatcher is checked against**, because the commonest
+> way for a shell's help to be wrong is for it to be written twice. The case runs
+> every name it lists and fails if the dispatcher falls through to "not a
+> command", then runs one it does not list so the check is not vacuous.
+>
+> **`mem` could not reach the memory map.** `Machine` is a stack local that `run`
+> owns by value for the life of the boot, and a task is handed one `u64`. Leaked
+> and passed as that argument: `run` never returns, so the value lives forever
+> either way -- what changes is who can see it. Still not a global, because phase
+> 4's argument was that scope is the enforcement, and a `&'static` handed to one
+> task is a much smaller claim than a static anything can read.
+>
+> **None of `report.rs` was reusable.** `report_frames` allocates a frame,
+> `report_heap` grows a thousand-element `Vec`, `report_paging` maps and unmaps a
+> page, `report_tables` takes an `int3` -- because the house rule is that a boot
+> which prints a number should have proved the thing behind it. Right once at
+> boot, wrong every time somebody types `mem`.
+>
+> **`peek` walks the page tables rather than reading and recovering.** It cannot
+> fault that way, and more usefully it can say *why*: "not canonical" and
+> "nothing maps it" are different mistakes, and a `peek` that answers "no" to
+> both is not much of a debugging tool. It checks both ends of the eight bytes,
+> because a read from the last address of a page reaches into the next one.
+>
+> **`copy_to_user` is `copy_from_user` with the exception-table entry moved.**
+> There the covered instruction is the load, because the store goes into a kernel
+> buffer the caller owns; here it is the store, because the load comes out of
+> one. Covering the wrong one looks identical, recovers from a fault that would
+> be a genuine kernel bug, and does not recover from the one it is for -- which
+> is a kernel panic rather than a red test.
+>
+> **`r10`, not `rcx`, and this is the first call that found out.** The ABI has
+> said so since phase 7 -- `syscall` destroys `rcx`, which is where the C ABI
+> puts argument four -- and nothing had four arguments until `SYS_INFO`.
+>
+> **One archive, not N files.** `handoff::classify` coalesces adjacent regions of
+> the same kind, so several `MT_INITRD` allocations that happen to abut merge
+> into one and the memory map stops being able to say where one file ends.
+>
+> **`BOOT_VERSION` bumped with no field moving.** The changelog's rule is
+> "moves, is added, *or changes meaning*", and this is what that clause is for: a
+> stale bootloader hands a fresh kernel one bare ELF where it expects an archive,
+> the kernel finds no members, and it quietly runs nothing.
+>
+> **The archive is the first thing this kernel parses that its own linker did not
+> write.** So the name field is NUL-*padded* rather than terminated -- a
+> hundred-character name has no terminator and a `CStr`-shaped parser reads into
+> the next field -- the octal arithmetic is checked, and every slice goes through
+> `get`. Swapping that one for `&archive[..]` turns the truncation case into a
+> panic, which is how it was checked.
+>
+> **The boot report lists the members rather than counting them**, because the
+> kernel looks them up by name: a `tar` without `--transform` stores
+> `target/x86_64-unknown-none/release/xnuil-init`, which is a perfectly valid
+> archive containing nothing the kernel can find.
+>
+> **Two shells reading one keyboard is one too many.** Both block on the same
+> queue, `wake_all` wakes both, and each keystroke goes to one of them. `ring3`
+> hands over and the kernel-mode shell exits.
+>
+> **The end-to-end case runs last, and had to.** `xsh` blocks on the keyboard
+> forever once it has run a line, so it is a task that never exits -- and `sched:
+> exited tasks are not scheduled` computes a floor for how many of those there
+> should be.
+
+Wants: nothing is ever torn down -- no `Drop` anywhere in `kernel/src/`, no
+`unmap_pages`, and `sched::exit` leaves the `Box<Task>` and its mapped stack in
+place, so a `Process` leaks its frames and its PML4. `MAX_TASKS` bounds total
+spawns *ever* rather than live tasks, because `NEXT_ID` is monotonic and both
+constructors assert against it, so spawn #65 panics for the whole boot; phase 9
+does not reach it because the builtins run in the shell's own task and `ring3`
+hands over exactly once. Recycling ids would break `stack_owner`'s
+arithmetic-only guarantee, which the fault path depends on. `serial.rs` is still
+transmit-only, so `just run-headless` has no way in and the shell is keyboard-
+only. And the 8259's in-service register is still unread by `idle`.

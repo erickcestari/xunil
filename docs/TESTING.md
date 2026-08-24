@@ -475,6 +475,94 @@ would bump is still zero after fifty yields. Replace `wait_until` with a
 `yield_now` loop and the counter half still passes while the state half goes red,
 which is the distinction the test exists to draw.
 
+## The trap that made every green run meaningless
+
+`just test` builds the kernel, copies it to the ESP, and boots it. The recipe
+set `-uo pipefail` and **not** `-e`, so when that build failed nothing stopped:
+the `cp` copied the *previous* binary, qemu booted it, the suite ran, and the
+recipe printed PASS.
+
+Found in phase 9 by injecting a deliberate syntax error into a parser and
+watching 74 tests pass. Every green run before that fix was evidence about
+whatever last compiled, not about the working tree.
+
+The fix is `|| exit 1` on the build and not `set -e`, and the distinction is
+worth keeping: the qemu line below it exits non-zero *on purpose* -- 33 for
+pass, 35 for a failed case, 124 for a timeout -- and the recipe reads `$?` to
+interpret it. `set -e` would abort before it could, turning every ordinary
+failure into an uninterpreted one.
+
+Worth checking after any edit to those recipes: put a `@@@` in a `.rs` file and
+confirm `just test` stops with the compiler's message rather than a green suite.
+
+## Typing at the shell from a test
+
+Phase 8 gave the tests a way to press keys with no keyboard -- 8042 command
+`0xd2`, which delivers a byte as though the keyboard had sent it. Phase 9 builds
+a `type_line` on it, so a case can type a whole command:
+
+```rust
+type_line("uptime\n");
+wait_for(|| shell::COMMANDS.load(Ordering::Relaxed) > before)
+```
+
+One key at a time, because the controller's output buffer holds a single byte
+and injecting again before the handler has read it overwrites it. Make codes
+only: the decoder produces a key on the press, and the release matters only for
+modifiers.
+
+The observable is the awkward part. Everything a shell does goes to the console,
+which a test cannot read back — so the assertions are on what a command *did*
+rather than what it printed. `shell::COMMANDS` counts lines run;
+`uaccess::REFUSED` and `uaccess::FAULTED` count what a syscall decided.
+
+That last pair is what makes the phase's central claim checkable. The same line,
+typed at the two prompts:
+
+```
+xnuil> peek 0xffffffff80000000
+  0xffffffff80000000: 0x000bebe9006a006a  j.j.....
+
+xnuil$ peek 0xffffffff80000000
+  0xffffffff80000000: not readable from here
+```
+
+In ring 0 it walks the page tables and neither counter moves. In ring 3 it is
+`SYS_PEEK`, `validate` refuses a kernel address by arithmetic, and `REFUSED`
+moves — which is the assertion, because the difference in the output is
+something only a person can see.
+
+The end-to-end shell cases run **last** in the suite. `xsh` blocks on the
+keyboard forever once it has run a line, so it is a task that never exits, and
+`sched: exited tasks are not scheduled` computes a floor for how many of those
+there should be. Running them earlier fails that case for a reason unrelated to
+what it tests.
+
+## Testing an editor without a screen
+
+The line editor is a pure function of keys and a `Host`, and the self-tests hand
+it a `Host` that writes into a buffer. No keyboard, no console, no task.
+
+That matters because none of an editor's failures fault. Backspace at column
+zero, insert at the end of a full buffer, delete with nothing to the right, caps
+lock inverted by shift — every one of them produces a line that is merely
+*wrong*, which is a thing to assert on rather than to look at. The cases are a
+table:
+
+```rust
+("backspace at the start does nothing", &[Key::Home, Key::Backspace], "echo hi"),
+("ctrl-w kills a word",                 &[Key::Char('\x17')],         "echo "),
+```
+
+Removing the shift in `insert` — so a mid-line character overwrites instead of
+inserting — turns exactly the two cases that type at the front red and leaves
+the rest green.
+
+The same trick covers `help`: the case runs every command the help table lists
+and fails if the dispatcher answers "not a command", then runs one that is *not*
+listed so the check cannot pass vacuously. A shell's help is wrong when it is
+written twice, and this is what stops it being written twice.
+
 ## Reading a backtrace
 
 Faults and panics print frame addresses, not symbols — resolving them in-kernel

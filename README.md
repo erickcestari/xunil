@@ -10,14 +10,35 @@ either binary links against.
 $ just run-kvm
 ```
 
-## What exists today (phase 6)
+## What exists today (phase 9, the last one)
 
 A UEFI application boots, loads the kernel off the ESP, and enters a higher-half
 kernel that then takes over completely: its own descriptor tables, its own frame
-allocator, its own page tables, its own heap, its own interrupt controller, and
-its own scheduler. Nothing the bootloader built is still in use — not even the
-handoff struct — interrupts are on, a clock is running, and when it finishes
-booting it does not halt. It idles:
+allocator, its own page tables, its own heap, its own interrupt controller, its
+own scheduler, and its own keyboard. Nothing the bootloader built is still in
+use — not even the handoff struct — interrupts are on, a clock is running, and
+when it finishes booting it does not halt. It gives you a prompt:
+
+```
+xsh. `help` for the commands.
+xnuil> uptime
+  up 4.1s, 4118 ticks from the local apic timer
+xnuil> peek 0xffffffff80000000
+  0xffffffff80000000: 0x000bebe9006a006a  j.j.....
+xnuil> ring3
+xsh: the console is ring 3's now.
+
+xsh, and this time in ring 3. `help` for the commands.
+xnuil$ peek 0xffffffff80000000
+  0xffffffff80000000: not readable from here
+```
+
+The same shell, at two privilege levels. The builtins are one crate both
+binaries link; the difference is that one reaches the machine by calling
+functions and the other by making system calls — and `peek` is where that stops
+being an implementation detail.
+
+Before that, it idles:
 
 ```
 xnuil bootloader (serial loopback ok)
@@ -94,9 +115,10 @@ tasks
   tasks         2 total, 2 runnable
     TaskId(0)  boot     Running
     TaskId(1)  idle     Runnable
+    TaskId(2)  kbd      Blocked
   round trip    2 switches across one yield, 642 cycles
 
-phase 6 complete: task 0 is leaving, the scheduler has it.
+phase 9 complete: there is a shell.
 ```
 
 Everything goes to COM1 *and* to a framebuffer text console. That table is read
@@ -131,7 +153,10 @@ backtrace:
 |---|---|---|
 | `boot_info/` | The `#[repr(C)]` handoff ABI. Compiled into both binaries, so it cannot drift. | any |
 | `boot/` | UEFI application: our own protocol bindings, ELF loader, page-table builder. | `x86_64-unknown-uefi` |
-| `kernel/` | The kernel: descriptor tables, trap entry, frame allocator, page tables, heap, ACPI, local APIC, clock, tasks and a scheduler, console, serial, spinlock. | `x86_64-unknown-none` |
+| `kernel/` | The kernel: descriptor tables, trap entry, frame allocator, page tables, heap, ACPI, local and I/O APIC, clock, tasks and a scheduler, syscalls and ring 3, PS/2 keyboard, console, serial, spinlock. | `x86_64-unknown-none` |
+| `elf/` | ELF64 header validation and `PT_LOAD` iteration, shared by the bootloader and the kernel. Parsing is shared; placement is not. | any |
+| `shell/` | `xsh`: the line editor, the builtins, and a `Host` trait that is the whole of the difference between running in ring 0 and ring 3. | any |
+| `user/` | Two ring-3 programs: `xnuil-init`, which exists to be killed on purpose, and `xsh`. | `x86_64-unknown-none` |
 
 The bootloader's `src/uefi/` is the interesting part: `EFI_BOOT_SERVICES`,
 `EFI_SYSTEM_TABLE`, GOP and the file protocols, declared field by field with
@@ -259,9 +284,15 @@ directory through QEMU's `vvfat` driver instead.
 
 ## Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md). Next up: userspace and syscalls — ring-3
-mappings, `SYSCALL`/`SYSRET`, a per-CPU block reached through `swapgs`, and an
-ELF loader reusing the one the bootloader already has.
+See [docs/ROADMAP.md](docs/ROADMAP.md). All ten phases are done, 0 through 9,
+and each one records what actually cost time rather than what the plan said —
+including the several occasions where injecting a bug on purpose found a
+different one.
+
+What it does not have, written down at the end of that file: nothing is ever
+torn down, so tasks and processes leak their stacks and page tables; `MAX_TASKS`
+bounds total spawns rather than live ones; the serial port cannot receive, so the
+shell is keyboard-only.
 
 ## Third-party content
 
