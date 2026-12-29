@@ -37,9 +37,13 @@ Change them if your distribution puts the files somewhere else.
 just              # build and boot in QEMU
 just run-kvm      # same, but faster (needs KVM)
 just test         # run the kernel self-tests
+just test-server  # boot, and check that its server answers
 just debug        # boot halted, waiting for gdb
 just gdb          # attach to it, from another terminal
 ```
+
+While it runs, `ncat localhost 7777` from another terminal connects to
+`hello-server`, a user mode program. Type `hello` and it answers `world`.
 
 Type `help` at the prompt to see the commands. To quit QEMU, press `Ctrl-A` and
 then `X` in the terminal.
@@ -69,7 +73,7 @@ The kernel runs at `0xffffffff80000000`. All physical memory is also mapped at
 | `kernel/` | The kernel |
 | `elf/` | ELF parser, used by the bootloader and the kernel |
 | `shell/` | The shell code, used in both kernel and user mode |
-| `user/` | The user mode programs: `xsh`, and `xnuil-init`, which crashes on purpose |
+| `user/` | The user mode programs: `xsh`, `hello-server`, and `xnuil-init`, which crashes on purpose |
 | `net/` | The network stack, with an example server that runs on Linux. See [net/README.md](net/README.md) |
 
 ## What is missing
@@ -77,8 +81,10 @@ The kernel runs at `0xffffffff80000000`. All physical memory is also mapped at
 It uses only one CPU. The locks depend on that, see `kernel/src/sync.rs`.
 
 There is no disk driver or filesystem. Programs come from an archive that the
-bootloader loads into memory. The network stack is only starting and is not
-connected to the kernel yet.
+bootloader loads into memory.
+
+Programs can accept TCP connections but not open them, and only one of them can
+listen at a time.
 
 ## More docs
 

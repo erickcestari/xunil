@@ -122,6 +122,11 @@ impl Connection {
         }
     }
 
+    /// How many bytes [`Self::send`] has room for.
+    pub fn send_room(&self) -> usize {
+        self.send_buffer.free()
+    }
+
     /// Queues all of `bytes`, or none of them if they do not fit. Returns
     /// whether they fit.
     #[must_use]

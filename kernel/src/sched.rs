@@ -28,6 +28,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::time::Duration;
 
 use crate::arch::x86_64::{cpu, gdt};
 use crate::backtrace;
@@ -210,6 +211,42 @@ pub fn wait_until<T>(mut ready: impl FnMut() -> Option<T>) -> T {
             core::hint::spin_loop();
         }
     }
+}
+
+/// [`wait_until`], but gives up with `None` once [`time::uptime`] reaches
+/// `deadline`.
+///
+/// [`time::uptime`]: crate::time::uptime
+pub fn wait_until_deadline<T>(
+    deadline: Duration,
+    mut ready: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    wait_until(|| {
+        if let Some(value) = ready() {
+            return Some(Some(value));
+        }
+        if crate::time::uptime() >= deadline {
+            return Some(None);
+        }
+        // Again on every check, because waking up clears it.
+        NEXT_DEADLINE.fetch_min(nanoseconds(deadline), Ordering::Relaxed);
+        None
+    })
+}
+
+/// The earliest deadline a blocked task waits for, in nanoseconds of uptime.
+static NEXT_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Wakes the tasks if a deadline has passed. Called on every tick.
+pub fn wake_expired() {
+    if nanoseconds(crate::time::uptime()) >= NEXT_DEADLINE.load(Ordering::Relaxed) {
+        NEXT_DEADLINE.store(u64::MAX, Ordering::Relaxed);
+        wake_all();
+    }
+}
+
+fn nanoseconds(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Mark the current task blocked and give the CPU away.
@@ -463,6 +500,10 @@ pub fn wait_for_exit(id: TaskId) -> ExitStatus {
 
 /// Stop running this task, for good.
 pub fn exit(status: ExitStatus) -> ! {
+    crate::socket::close_all(current_id());
+    // Off until the switch. A tick after the state changes would switch away
+    // for good, before `wake_all` tells the waiter.
+    cpu::disable_interrupts();
     {
         let mut guard = SCHEDULER.lock();
         if let Some(scheduler) = guard.as_mut() {
@@ -478,6 +519,11 @@ pub fn exit(status: ExitStatus) -> ! {
     // hangs after the program it started has already finished.
     wake_all();
 
+    // Checked here because the race itself almost never shows up in a test.
+    assert!(
+        !cpu::interrupts_enabled(),
+        "a task exited with interrupts on: a tick could stop it before it wakes its waiter",
+    );
     schedule();
     unreachable!("an exited task was scheduled again")
 }

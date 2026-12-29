@@ -21,6 +21,19 @@ pub const SYS_PEEK: u64 = 8;
 pub const SYS_CLEAR: u64 = 9;
 pub const SYS_SPAWN: u64 = 10;
 pub const SYS_WAIT: u64 = 11;
+pub const SYS_LISTEN: u64 = 12;
+pub const SYS_ACCEPT: u64 = 13;
+pub const SYS_RECEIVE: u64 = 14;
+pub const SYS_SEND: u64 = 15;
+pub const SYS_CLOSE: u64 = 16;
+pub const SYS_SELECT: u64 = 17;
+
+/// Socket numbers are below this.
+pub const MAX_SOCKETS: usize = 16;
+/// The most one [`send`] takes.
+pub const MAX_SEND: usize = 256;
+/// Nothing to read or no room to write now. [`select`] waits for it.
+pub const WOULD_BLOCK: i64 = -3;
 
 pub const INFO_MEMORY: u64 = 0;
 pub const INFO_TASK: u64 = 1;
@@ -107,6 +120,59 @@ pub fn spawn(name: &str) -> i64 {
 /// Wait for a task. Returns its exit encoded; see `xnuil_shell::Exit::decode`.
 pub fn wait(id: u64) -> i64 {
     unsafe { syscall3(SYS_WAIT, id, 0, 0) }
+}
+
+/// Accept connections on `port`. Returns the listening socket, or negative.
+pub fn listen(port: u16) -> i64 {
+    unsafe { syscall3(SYS_LISTEN, port.into(), 0, 0) }
+}
+
+/// Returns the socket of a new connection, or negative.
+pub fn accept(listener: usize) -> i64 {
+    unsafe { syscall3(SYS_ACCEPT, listener as u64, 0, 0) }
+}
+
+/// Returns how many bytes arrived, 0 if the peer closed, or negative.
+pub fn receive(socket: usize, buf: &mut [u8]) -> i64 {
+    unsafe {
+        syscall3(
+            SYS_RECEIVE,
+            socket as u64,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+        )
+    }
+}
+
+/// Queues all of `bytes`, or returns negative and queues nothing.
+pub fn send(socket: usize, bytes: &[u8]) -> i64 {
+    unsafe {
+        syscall3(
+            SYS_SEND,
+            socket as u64,
+            bytes.as_ptr() as u64,
+            bytes.len() as u64,
+        )
+    }
+}
+
+pub fn close(socket: usize) -> i64 {
+    unsafe { syscall3(SYS_CLOSE, socket as u64, 0, 0) }
+}
+
+/// Sets of sockets, one bit for each.
+pub struct Ready {
+    pub read: u16,
+    pub write: u16,
+}
+
+/// Wait until one of these sockets is ready. `None` if one of them is not ours.
+pub fn select(read: u16, write: u16) -> Option<Ready> {
+    let result = unsafe { syscall3(SYS_SELECT, read.into(), write.into(), 0) };
+    (result >= 0).then_some(Ready {
+        read: result as u16,
+        write: (result >> 16) as u16,
+    })
 }
 
 /// Blank the console. Not an escape sequence: see `SYS_CLEAR` in the kernel.

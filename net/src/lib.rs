@@ -28,4 +28,4 @@ pub use connection::Connection;
 pub use device::{Device, MAX_FRAME, TransmitError};
 pub use ethernet::EthernetFrame;
 pub use ipv4::Ipv4Config;
-pub use stack::Stack;
+pub use stack::{ConnectionId, Stack};

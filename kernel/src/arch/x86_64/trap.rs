@@ -265,6 +265,7 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
             // forever -- with `uptime` still advancing while `ticks` stood
             // still, which is the symptom phase 5 built two clocks to show.
             crate::time::on_tick();
+            crate::sched::wake_expired();
             crate::sched::preempt();
         },
 
@@ -274,6 +275,11 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
 
         vector if vector == crate::drivers::serial::SERIAL_VECTOR as usize => unsafe {
             crate::drivers::serial::on_interrupt()
+        },
+
+        // Not a constant: the firmware picks the card's line.
+        vector if crate::drivers::e1000::vector() == Some(vector) => unsafe {
+            crate::drivers::e1000::on_interrupt()
         },
 
         // A spurious interrupt sets no in-service bit and raises no priority,

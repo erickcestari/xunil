@@ -3,7 +3,7 @@
 A small TCP/IP stack in Rust, written to learn how networks work. It goes from
 Ethernet frames up to TCP connections. It is `no_std` and has no dependencies.
 
-It will be the network stack of the [xnuil](../README.md) kernel. For now it
+It is the network stack of the [xnuil](../README.md) kernel. It also
 runs on Linux, over a TAP device: a fake network card with a program on the
 other side of the cable.
 

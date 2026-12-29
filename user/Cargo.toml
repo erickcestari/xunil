@@ -15,5 +15,9 @@ path = "src/main.rs"
 name = "xsh"
 path = "src/xsh.rs"
 
+[[bin]]
+name = "hello-server"
+path = "src/hello_server.rs"
+
 [dependencies]
 xnuil-shell = { path = "../shell" }

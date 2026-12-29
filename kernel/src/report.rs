@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 use crate::acpi;
 use crate::arch::x86_64::{apic, ioapic, pic};
+use crate::drivers::{e1000, pci};
 use crate::heap;
 use crate::input;
 use crate::layout;
@@ -24,6 +25,7 @@ use crate::memory::{self, Frame, Page, VirtAddr};
 use crate::sched;
 use crate::time;
 use crate::{print, println};
+use xnuil_net::Device;
 
 /// Print everything known about the machine and the handoff.
 ///
@@ -46,6 +48,8 @@ pub fn boot(
     report_paging(machine);
     report_heap();
     report_acpi();
+    report_pci();
+    report_network();
     report_time();
     report_keyboard();
     report_tables();
@@ -230,6 +234,40 @@ fn report_acpi() {
     if found.is_none() {
         println!("  none readable");
     }
+}
+
+fn report_pci() {
+    println!();
+    println!("pci");
+    for function in pci::scan() {
+        println!(
+            "  {}       {:04x}:{:04x}  {}",
+            function.address,
+            function.vendor,
+            function.device_id,
+            function.class_name(),
+        );
+    }
+}
+
+fn report_network() {
+    println!();
+    println!("network");
+    let found = e1000::with(|card| {
+        let [a, b, c, d, e, f] = card.mac();
+        println!("  card          e1000");
+        println!("  mac           {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}");
+        println!(
+            "  link          {}",
+            if card.is_link_up() { "up" } else { "down" }
+        );
+    });
+    if found.is_none() {
+        println!("  card          none");
+        return;
+    }
+    let (irq, route) = e1000::interrupt();
+    println!("  interrupt     irq {irq}, {}", route.name());
 }
 
 /// The clock, and how it was arrived at.

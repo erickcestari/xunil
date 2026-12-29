@@ -14,13 +14,43 @@ use crate::{Device, MAX_FRAME, TransmitError};
 
 const MAX_CONNECTIONS: usize = 8;
 
+/// Names a connection for as long as the stack lives. Never used again for
+/// another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionId(u64);
+
+/// What the application did with a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Usage {
+    /// Not returned by [`Stack::accept`] yet.
+    Waiting,
+    Accepted,
+    /// Nobody reads it anymore. It stays until TCP is done with it.
+    Released,
+}
+
+#[derive(Debug)]
+struct Entry {
+    id: ConnectionId,
+    usage: Usage,
+    connection: Connection,
+}
+
+impl Entry {
+    fn release(&mut self) {
+        self.usage = Usage::Released;
+        self.connection.close();
+    }
+}
+
 /// One host on the network, with one address.
 pub struct Stack {
     config: Ipv4Config,
     secret: [u64; 2],
     arp_table: ArpTable,
     listening_port: Option<u16>,
-    connections: [Option<Connection>; MAX_CONNECTIONS],
+    connections: [Option<Entry>; MAX_CONNECTIONS],
+    next_id: u64,
 }
 
 impl Stack {
@@ -37,6 +67,7 @@ impl Stack {
             arp_table: ArpTable::new(),
             listening_port: None,
             connections: [const { None }; MAX_CONNECTIONS],
+            next_id: 0,
         }
     }
 
@@ -45,11 +76,71 @@ impl Stack {
         self.listening_port = Some(port);
     }
 
-    /// The connections the application can use.
+    /// Refuses new connections from now on, and releases the ones that
+    /// [`Self::accept`] did not return yet.
+    pub fn stop_listening(&mut self) {
+        self.listening_port = None;
+        for entry in self.connections.iter_mut().flatten() {
+            if entry.usage == Usage::Waiting {
+                entry.release();
+            }
+        }
+    }
+
+    /// The oldest connection that this has not returned before.
+    pub fn accept(&mut self) -> Option<ConnectionId> {
+        let entry = self
+            .connections
+            .iter_mut()
+            .flatten()
+            .filter(|entry| entry.usage == Usage::Waiting && entry.connection.is_established())
+            .min_by_key(|entry| entry.id.0)?;
+        entry.usage = Usage::Accepted;
+        Some(entry.id)
+    }
+
+    /// Whether [`Self::accept`] has a connection to return.
+    pub fn can_accept(&self) -> bool {
+        self.connections
+            .iter()
+            .flatten()
+            .any(|entry| entry.usage == Usage::Waiting && entry.connection.is_established())
+    }
+
+    /// `None` once the connection is over.
+    pub fn connection(&mut self, id: ConnectionId) -> Option<&mut Connection> {
+        self.connections
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.id == id)
+            .map(|entry| &mut entry.connection)
+    }
+
+    /// Closes a connection that the application is done with. What it queued is
+    /// still sent, and what arrives is thrown away.
+    pub fn release(&mut self, id: ConnectionId) {
+        if let Some(entry) = self
+            .connections
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.id == id)
+        {
+            entry.release();
+        }
+    }
+
+    /// Whether there is no connection at all, so that no timer is running.
+    pub fn is_idle(&self) -> bool {
+        self.connections.iter().all(Option::is_none)
+    }
+
+    /// The connections the application can use. An alternative to
+    /// [`Self::accept`], for one that serves them all the same way.
     pub fn connections(&mut self) -> impl Iterator<Item = &mut Connection> {
         self.connections
             .iter_mut()
             .flatten()
+            .map(|entry| &mut entry.connection)
             .filter(|connection| connection.is_established())
     }
 
@@ -68,9 +159,15 @@ impl Stack {
         device: &mut impl Device,
     ) -> Result<(), TransmitError> {
         for slot in &mut self.connections {
-            let Some(connection) = slot else {
+            let Some(Entry {
+                usage, connection, ..
+            }) = slot
+            else {
                 continue;
             };
+            if *usage == Usage::Released {
+                connection.consume(connection.received().len());
+            }
             if connection.check_timer(now) {
                 *slot = None;
                 continue;
@@ -223,7 +320,7 @@ impl Stack {
         now: Duration,
     ) -> Option<TcpSegment<'static>> {
         for slot in &mut self.connections {
-            if let Some(connection) = slot
+            if let Some(Entry { connection, .. }) = slot
                 && connection.matches(peer_ip, segment)
             {
                 return match connection.handle(segment, now) {
@@ -246,10 +343,18 @@ impl Stack {
         let slot = self
             .connections
             .iter_mut()
-            .filter(|slot| slot.as_ref().is_none_or(Connection::is_in_time_wait))
+            .filter(|slot| {
+                slot.as_ref()
+                    .is_none_or(|entry| entry.connection.is_in_time_wait())
+            })
             .min_by_key(|slot| slot.is_some())?;
         let (connection, syn_ack) = Connection::accept(peer_ip, segment, initial_sequence, now);
-        *slot = Some(connection);
+        *slot = Some(Entry {
+            id: ConnectionId(self.next_id),
+            usage: Usage::Waiting,
+            connection,
+        });
+        self.next_id += 1;
         Some(syn_ack)
     }
 
@@ -594,6 +699,62 @@ mod tests {
     }
 
     #[test]
+    fn each_connection_is_accepted_once() {
+        let mut stack = stack();
+        stack.listen(7777);
+        assert_eq!(stack.accept(), None);
+        connect(&mut stack, 40000);
+        connect(&mut stack, 40001);
+
+        assert!(stack.can_accept());
+        let first = stack.accept().unwrap();
+        let second = stack.accept().unwrap();
+        assert_ne!(first, second);
+        assert!(!stack.can_accept());
+        assert_eq!(stack.accept(), None);
+        assert!(stack.connection(first).unwrap().send(b"world"));
+        assert_eq!(stack.connection(second).unwrap().send_room(), 1024);
+    }
+
+    #[test]
+    fn a_connection_nobody_accepted_is_closed_with_the_listener() {
+        let mut stack = stack();
+        stack.listen(7777);
+        connect(&mut stack, 40000);
+        stack.stop_listening();
+        assert_eq!(stack.accept(), None);
+
+        let sent = send_pending(&mut stack).expect("no FIN was sent");
+        let segment = &sent[ethernet::HEADER_LEN + ipv4::HEADER_LEN..];
+        assert!(TcpSegment::parse(segment, OUR_IP, PEER_IP).unwrap().fin);
+        let syn = TcpSegment {
+            source_port: 40001,
+            ..CONNECT
+        };
+        let sent = answer_to_segment(&mut stack, syn).expect("no reset was sent");
+        assert!(TcpSegment::parse(&sent, OUR_IP, PEER_IP).unwrap().rst);
+    }
+
+    #[test]
+    fn a_released_connection_throws_away_what_arrives() {
+        let mut stack = stack();
+        stack.listen(7777);
+        let ack = connect(&mut stack, 40000);
+        let id = stack.accept().unwrap();
+        let data = TcpSegment {
+            psh: true,
+            payload: b"hello",
+            ..ack
+        };
+        answer_to_segment(&mut stack, data);
+        assert_eq!(stack.connection(id).unwrap().received(), b"hello");
+
+        stack.release(id);
+        send_pending(&mut stack);
+        assert_eq!(stack.connection(id).unwrap().received(), b"");
+    }
+
+    #[test]
     fn a_closed_connection_makes_room_for_another() {
         let mut stack = stack();
         stack.listen(7777);
@@ -716,7 +877,11 @@ mod tests {
         };
         assert_eq!(connection.handle(&ack, Duration::ZERO), Outcome::Keep(None));
         assert!(connection.send(b"world"));
-        stack.connections[0] = Some(connection);
+        stack.connections[0] = Some(Entry {
+            id: ConnectionId(0),
+            usage: Usage::Waiting,
+            connection,
+        });
         assert_eq!(asked_for(send_pending(&mut stack)), Some(CONFIG.gateway));
     }
 

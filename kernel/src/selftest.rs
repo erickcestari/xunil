@@ -13,6 +13,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
 
 use xnuil_boot_info::MemoryKind;
 
@@ -20,7 +21,7 @@ use crate::acpi;
 use crate::arch::x86_64::{apic, cpu, ioapic, percpu, pic, syscall};
 use crate::arch::x86_64::{gdt, qemu, trap};
 use crate::console::{self, framebuffer::Color};
-use crate::drivers::{ps2, serial};
+use crate::drivers::{e1000, pci, ps2, serial};
 use crate::initrd;
 use crate::input;
 use crate::layout;
@@ -33,11 +34,13 @@ use crate::process::Placement;
 use crate::report;
 use crate::sched;
 use crate::shell;
+use crate::socket;
 use crate::task;
 use crate::task::State;
 use crate::time;
 use crate::uaccess;
 use crate::{print, println};
+use xnuil_net::{Device, EthernetFrame, MAX_FRAME, TransmitError};
 use xnuil_shell::Host;
 
 static PASSED: AtomicU32 = AtomicU32::new(0);
@@ -2414,15 +2417,16 @@ fn test_the_local_apic_is_healthy() -> bool {
 /// the fallback needs.
 ///
 /// The mask is the whole assertion, and it is worth stating positively: on the
-/// APIC path *nothing* comes through the 8259, and on the fallback exactly IRQ0
-/// and IRQ1 do. A line that quietly opened would deliver into `unexpected`, and
+/// APIC path *nothing* comes through the 8259, and on the fallback only the lines
+/// of the devices we drive do. A line that quietly opened would deliver into `unexpected`, and
 /// while `interrupts: nothing stray arrived` would eventually catch it, this
 /// says which line before anything has to arrive.
 fn test_the_pic_is_where_it_should_be() -> bool {
     let (master, slave) = pic::masks();
     // Computed from what actually came up rather than written down. Every line
     // this kernel opens is a device it drives, and the list has grown once a
-    // phase: IRQ0 for the 8254, IRQ1 for the keyboard, IRQ4 for the serial port.
+    // phase: IRQ0 for the 8254, IRQ1 for the keyboard, IRQ4 for the serial port,
+    // and the network card on the line the firmware gave it.
     let mut want_master = 0xffu8;
     if time::source() == time::Source::Pit {
         want_master &= !(1 << 0);
@@ -2433,8 +2437,20 @@ fn test_the_pic_is_where_it_should_be() -> bool {
     if serial::route() == serial::Route::Pic {
         want_master &= !(1 << 4);
     }
-    if master != want_master || slave != 0xff {
-        println!("       masks {master:#04x}/{slave:#04x}, wanted {want_master:#04x}/0xff");
+    let mut want_slave = 0xffu8;
+    if let (irq, e1000::Route::Pic) = e1000::interrupt() {
+        if irq < 8 {
+            want_master &= !(1 << irq);
+        } else {
+            want_slave &= !(1 << (irq - 8));
+            // The line the slave is connected to.
+            want_master &= !(1 << 2);
+        }
+    }
+    if master != want_master || slave != want_slave {
+        println!(
+            "       masks {master:#04x}/{slave:#04x}, wanted {want_master:#04x}/{want_slave:#04x}"
+        );
         return false;
     }
     true
@@ -3198,6 +3214,173 @@ fn test_the_handoff_came_back(machine: &Machine) -> bool {
     true
 }
 
+/// The devices QEMU's q35 machine has, and the card the `justfile` adds.
+fn test_pci_scan() -> bool {
+    let functions = pci::scan();
+    let mut ok = true;
+    for (name, class, subclass) in [
+        ("host bridge", 0x06, 0x00),
+        // Function 2 of its device, so this one checks those are looked at.
+        ("sata controller", 0x01, 0x06),
+        ("ethernet controller", 0x02, 0x00),
+    ] {
+        let count = functions
+            .iter()
+            .filter(|function| (function.class, function.subclass) == (class, subclass))
+            .count();
+        if count != 1 {
+            println!("       found {count} of {name}, expected 1");
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// Asks who has 10.0.2.2, the address QEMU's network gives itself.
+fn ask_for_the_gateway() -> Result<(), TransmitError> {
+    e1000::with(|card| {
+        let mac = card.mac();
+        let mut frame = [0; 42];
+        frame[0..6].fill(0xff);
+        frame[6..12].copy_from_slice(&mac);
+        frame[12..14].copy_from_slice(&[0x08, 0x06]);
+        // Ethernet and IPv4, and a request.
+        frame[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+        frame[22..28].copy_from_slice(&mac);
+        frame[28..32].copy_from_slice(&[10, 0, 2, 15]);
+        frame[38..42].copy_from_slice(&[10, 0, 2, 2]);
+        card.transmit(&frame)
+    })
+    .unwrap_or(Err(TransmitError::Failed))
+}
+
+/// Waits up to `patience` for the gateway's answer. Skips other frames.
+fn gateway_answered(patience: Duration) -> bool {
+    let deadline = time::uptime() + patience;
+    let mut buf = [0; MAX_FRAME];
+    while time::uptime() < deadline {
+        let Some(len) = e1000::with(|card| card.receive(&mut buf)).flatten() else {
+            core::hint::spin_loop();
+            continue;
+        };
+        let is_answer = EthernetFrame::parse(&buf[..len]).is_some_and(|frame| {
+            frame.ethertype == 0x0806
+                // A reply, from 10.0.2.2.
+                && frame.payload.get(6..8) == Some(&[0, 2])
+                && frame.payload.get(14..18) == Some(&[10, 0, 2, 2])
+        });
+        if is_answer {
+            return true;
+        }
+    }
+    false
+}
+
+/// More rounds than a ring has descriptors, so both go around.
+fn test_the_gateway_answers() -> bool {
+    for round in 0..100 {
+        if let Err(error) = ask_for_the_gateway() {
+            println!("       could not send request {round}: {error:?}");
+            return false;
+        }
+        if !gateway_answered(Duration::from_secs(1)) {
+            println!("       no answer to request {round}");
+            return false;
+        }
+    }
+    true
+}
+
+/// Gets more answers than fit while nobody reads them, and then goes on.
+fn test_a_full_receive_ring() -> bool {
+    for _ in 0..100 {
+        // Being busy is fine here, the ring only has to fill up.
+        let _ = ask_for_the_gateway();
+    }
+    let mut answers = 0;
+    while gateway_answered(Duration::from_millis(50)) {
+        answers += 1;
+    }
+    if answers < 31 {
+        println!("       only {answers} answers were kept, and 31 fit");
+        return false;
+    }
+    test_the_gateway_answers()
+}
+
+fn test_an_answer_interrupts() -> bool {
+    // What earlier tests left behind.
+    while gateway_answered(Duration::from_millis(20)) {}
+    e1000::take_frames_waiting();
+
+    let before = e1000::INTERRUPTS.load(Ordering::Relaxed);
+    if ask_for_the_gateway().is_err() {
+        return false;
+    }
+    let deadline = time::uptime() + Duration::from_secs(1);
+    let woken = sched::wait_until_deadline(deadline, || e1000::take_frames_waiting().then_some(()));
+    let interrupts = e1000::INTERRUPTS.load(Ordering::Relaxed) - before;
+    // One frame is one interrupt. Many would mean that the line stays raised.
+    if woken.is_none() || interrupts != 1 {
+        println!(
+            "       woken: {}, after {interrupts} interrupts",
+            woken.is_some()
+        );
+        return false;
+    }
+    gateway_answered(Duration::from_millis(20))
+}
+
+fn test_a_wait_gives_up() -> bool {
+    const PATIENCE: Duration = Duration::from_millis(30);
+    let start = time::uptime();
+    let result = sched::wait_until_deadline(start + PATIENCE, || None::<()>);
+    let waited = time::uptime() - start;
+    if result.is_some() || waited < PATIENCE || waited > PATIENCE * 4 {
+        println!("       waited {waited:?} instead of {PATIENCE:?}");
+        return false;
+    }
+    true
+}
+
+/// The kernel closes what a task left open, or the port would be lost.
+fn test_a_port_is_given_back() -> bool {
+    extern "C" fn listen_and_exit(_: u64) {
+        let code = match socket::listen(7777) {
+            // Nobody has connected yet.
+            Ok(listener) if socket::accept(listener) == Err(socket::Error::WouldBlock) => 0,
+            _ => 1,
+        };
+        sched::exit(sched::ExitStatus::Code(code));
+    }
+
+    for round in 0..2 {
+        let Ok(id) = sched::spawn("listener", listen_and_exit, 0) else {
+            return false;
+        };
+        let status = sched::wait_for_exit(id);
+        if status != sched::ExitStatus::Code(0) {
+            println!("       task {round} could not listen: {status:?}");
+            return false;
+        }
+    }
+
+    // A second listener is refused, and so is a number that is not ours.
+    let Ok(listener) = socket::listen(7777) else {
+        return false;
+    };
+    let second = socket::listen(7778);
+    let closed = socket::close(listener);
+    second == Err(socket::Error::Busy)
+        && closed == Ok(())
+        && socket::close(listener) == Err(socket::Error::BadSocket)
+}
+
+fn test_a_long_frame_is_refused() -> bool {
+    let sent = e1000::with(|card| card.transmit(&[0; MAX_FRAME + 1]));
+    sent == Some(Err(TransmitError::TooLong))
+}
+
 pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
     println!();
     println!("kernel self-tests");
@@ -3407,6 +3590,32 @@ pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
         test_a_looped_back_byte_becomes_a_key(),
     );
     record("serial: the terminal decoder", test_the_terminal_decoder());
+
+    record("pci: the scan finds the network card", test_pci_scan());
+    record(
+        "e1000: the gateway answers, all around the rings",
+        test_the_gateway_answers(),
+    );
+    record(
+        "e1000: it recovers from a full receive ring",
+        test_a_full_receive_ring(),
+    );
+    record(
+        "e1000: an answer interrupts and wakes the waiter",
+        test_an_answer_interrupts(),
+    );
+    record(
+        "sched: a wait gives up at its deadline",
+        test_a_wait_gives_up(),
+    );
+    record(
+        "socket: a task that ends gives its port back",
+        test_a_port_is_given_back(),
+    );
+    record(
+        "e1000: a frame that is too long is refused",
+        test_a_long_frame_is_refused(),
+    );
 
     record("keyboard: irq1 is routed", test_irq1_is_routed());
     record(

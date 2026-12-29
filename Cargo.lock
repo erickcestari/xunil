@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "xnuil-boot-info",
  "xnuil-elf",
+ "xnuil-net",
  "xnuil-shell",
 ]
 

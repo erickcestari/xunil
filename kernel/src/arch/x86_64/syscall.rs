@@ -34,6 +34,7 @@ use core::arch::naked_asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sched;
+use crate::socket;
 use crate::time;
 
 use super::gdt;
@@ -61,6 +62,18 @@ pub const SYS_PEEK: u64 = 8;
 pub const SYS_SPAWN: u64 = 10;
 /// Wait for a task to finish. Returns its exit, encoded.
 pub const SYS_WAIT: u64 = 11;
+
+/// Accept TCP connections on a port. Returns a socket; see [`crate::socket`].
+pub const SYS_LISTEN: u64 = 12;
+/// A socket for the next connection of a listening one.
+pub const SYS_ACCEPT: u64 = 13;
+/// Returns how many bytes arrived, or 0 if the peer closed.
+pub const SYS_RECEIVE: u64 = 14;
+pub const SYS_SEND: u64 = 15;
+pub const SYS_CLOSE: u64 = 16;
+/// Wait for any of the sockets in two sets, to read and to write. Returns the
+/// ready ones, with the write set in bits 16 to 31.
+pub const SYS_SELECT: u64 = 17;
 
 /// Longest program name a `SYS_SPAWN` will look at.
 ///
@@ -93,6 +106,16 @@ pub const ENOSYS: u64 = u64::MAX;
 /// kernel's layout it has no business knowing. The kernel counts them
 /// separately for itself; see [`crate::uaccess`].
 pub const EFAULT: u64 = u64::MAX - 1;
+
+/// Nothing to read or no room to write now.
+pub const EWOULDBLOCK: u64 = u64::MAX - 2;
+/// Not a socket of this task, or of the wrong kind.
+pub const EBADSOCKET: u64 = u64::MAX - 3;
+pub const EDISCONNECTED: u64 = u64::MAX - 4;
+/// The port or every socket is taken.
+pub const EBUSY: u64 = u64::MAX - 5;
+pub const ENONETWORK: u64 = u64::MAX - 6;
+pub const ETOOLONG: u64 = u64::MAX - 7;
 
 /// Most a single `write` will move. Not a limit on what a program can print --
 /// it can call again -- but a bound on how long one syscall holds the console
@@ -310,6 +333,15 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
         }
         SYS_SPAWN => spawn(frame.rdi, frame.rsi),
         SYS_WAIT => wait(frame.rdi),
+        SYS_LISTEN => match u16::try_from(frame.rdi) {
+            Ok(port) => socket_result(socket::listen(port).map(|socket| socket as u64)),
+            Err(_) => EBADSOCKET,
+        },
+        SYS_ACCEPT => socket_result(socket::accept(frame.rdi as usize).map(|socket| socket as u64)),
+        SYS_RECEIVE => receive(frame.rdi as usize, frame.rsi, frame.rdx),
+        SYS_SEND => send(frame.rdi as usize, frame.rsi, frame.rdx),
+        SYS_CLOSE => socket_result(socket::close(frame.rdi as usize).map(|()| 0)),
+        SYS_SELECT => select(frame.rdi, frame.rsi),
         _ => ENOSYS,
     };
 }
@@ -463,6 +495,55 @@ fn spawn(ptr: u64, len: u64) -> u64 {
 /// Wait for a task and return how it went, encoded.
 fn wait(id: u64) -> u64 {
     sched::wait_for_exit(crate::task::TaskId(id)).encode()
+}
+
+/// Receive up to `len` bytes into the user address `ptr`. If the address turns
+/// out to be bad, the bytes are lost.
+fn receive(socket: usize, ptr: u64, len: u64) -> u64 {
+    let mut buffer = [0u8; WRITE_MAX];
+    let len = (len as usize).min(WRITE_MAX);
+    // With no room, 0 would say that the peer closed.
+    if len == 0 {
+        return EFAULT;
+    }
+    match socket::receive(socket, &mut buffer[..len]) {
+        Ok(received) => match crate::uaccess::copy_to_user(ptr, &buffer[..received]) {
+            Some(copied) if copied == received => received as u64,
+            _ => EFAULT,
+        },
+        Err(error) => socket_result(Err(error)),
+    }
+}
+
+fn send(socket: usize, ptr: u64, len: u64) -> u64 {
+    let mut buffer = [0u8; socket::MAX_SEND];
+    let Some(bytes) = buffer.get_mut(..len as usize) else {
+        return ETOOLONG;
+    };
+    if crate::uaccess::copy_from_user(bytes, ptr) != Some(bytes.len()) {
+        return EFAULT;
+    }
+    socket_result(socket::send(socket, bytes).map(|()| len))
+}
+
+fn select(read: u64, write: u64) -> u64 {
+    let (Ok(read), Ok(write)) = (u16::try_from(read), u16::try_from(write)) else {
+        return EBADSOCKET;
+    };
+    let ready = socket::select(socket::Set { read, write });
+    socket_result(ready.map(|ready| u64::from(ready.read) | u64::from(ready.write) << 16))
+}
+
+fn socket_result(result: Result<u64, socket::Error>) -> u64 {
+    match result {
+        Ok(value) => value,
+        Err(socket::Error::WouldBlock) => EWOULDBLOCK,
+        Err(socket::Error::BadSocket) => EBADSOCKET,
+        Err(socket::Error::Disconnected) => EDISCONNECTED,
+        Err(socket::Error::Busy) => EBUSY,
+        Err(socket::Error::NoNetwork) => ENONETWORK,
+        Err(socket::Error::TooLong) => ETOOLONG,
+    }
 }
 
 /// A number ring 3 wanted the kernel to see.

@@ -30,10 +30,12 @@ mod input;
 mod layout;
 mod machine;
 mod memory;
+mod network;
 mod process;
 mod report;
 mod sched;
 mod shell;
+mod socket;
 #[cfg(feature = "selftest")]
 #[macro_use]
 mod selftest;
@@ -170,6 +172,12 @@ fn run(machine: Machine) -> ! {
         println!("  serial in     not usable ({error:?})");
     }
 
+    // Needs the clock, to wait for the card to reset.
+    match unsafe { drivers::e1000::init() } {
+        Ok(()) => network::init(),
+        Err(error) => println!("  network card  not usable ({error:?})"),
+    }
+
     // The test build wants this context too -- a failing fault test is much
     // easier to read next to cr3 and the memory totals -- just without the
     // forty-line region dump.
@@ -282,6 +290,14 @@ fn run(machine: Machine) -> ! {
         if typeable {
             sched::spawn("xsh", shell::xsh, machine as *const Machine as u64)
                 .expect("could not spawn the shell");
+        }
+
+        // Not under `--features selftest`, where the suite uses the card.
+        if drivers::e1000::vector().is_some() {
+            sched::spawn("net", network::network, 0).expect("could not spawn the network task");
+            if let Err(error) = shell::spawn_named("hello-server") {
+                println!("  hello-server  will not start ({error})");
+            }
         }
 
         // Not `halt_forever`. The machine now idles rather than stopping: the

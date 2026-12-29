@@ -16,6 +16,7 @@ kernel_elf    := "target/" + kernel_target + "/release/xnuil"
 boot_efi      := "target/" + boot_target + "/release/xnuil-boot.efi"
 init_elf      := "target/" + kernel_target + "/release/xnuil-init"
 xsh_elf       := "target/" + kernel_target + "/release/xsh"
+hello_elf     := "target/" + kernel_target + "/release/hello-server"
 initrd        := "build/initrd.tar"
 
 # The ring-3 program is built for the same target as the kernel, which is the
@@ -39,9 +40,16 @@ user_rustflags := "-C relocation-model=static" \
 #
 # The ESP is handed to QEMU as a directory. Its vvfat driver presents it to the
 # firmware as a FAT volume, which is why no mkfs.fat is needed to iterate.
+#
+# Every frame the card sends or receives goes to `build/net.pcap`, for Wireshark.
+# The empty `romfile` leaves out the card's network boot code, so the firmware
+# does not try to boot from it.
+#
 # Everything except the machine model, which `test-pit` varies.
 qemu_flags := "" \
-    + " -net none" \
+    + " -cpu qemu64,+rdrand" \
+    + " -device e1000,netdev=net0,romfile=" \
+    + " -object filter-dump,id=dump0,netdev=net0,file=build/net.pcap" \
     + " -no-reboot" \
     + " -drive if=pflash,unit=0,format=raw,readonly=on,file=" + ovmf_code \
     + " -drive if=pflash,unit=1,format=raw,file=build/OVMF_VARS.fd" \
@@ -55,16 +63,23 @@ qemu_base := "qemu-system-x86_64 -machine q35" + qemu_flags
 # an RSDP, but there is no MADT behind it -- so the kernel finds no local APIC
 # description and takes the 8259 + 8254 path. The real fallback, in the same
 # binary, rather than a compile-time arm that would rot untested.
-qemu_pit := "qemu-system-x86_64 -machine q35,acpi=off" + qemu_flags + " -display none"
+qemu_pit := "qemu-system-x86_64 -machine q35,acpi=off" + qemu_flags + net_plain + " -display none"
+
+# Port 7777 of this computer, and only from this computer, leads to the server
+# inside xnuil.
+port := "7777"
+net_server := " -netdev user,id=net0,hostfwd=tcp:127.0.0.1:" + port + "-:7777"
 
 # Interactive runs keep -no-shutdown so a triple fault leaves the machine
 # stopped for inspection instead of vanishing into a reset.
-qemu := qemu_base + " -no-shutdown"
+qemu := qemu_base + net_server + " -no-shutdown"
 
 # The test run must NOT: -no-shutdown makes QEMU pause on a guest shutdown
 # request rather than exit, and that swallows the debug-exit device -- the
 # tests all pass and the run then hangs until the timeout kills it.
-qemu_test := qemu_base + " -display none"
+# It gets no port, so that it can run at the same time as another QEMU.
+net_plain := " -netdev user,id=net0"
+qemu_test := qemu_base + net_plain + " -display none"
 
 default: run
 
@@ -94,7 +109,7 @@ build: boot kernel user
 initrd: user
     mkdir -p build
     tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime=@0 \
-        --transform='s|.*/||' -cf {{initrd}} {{init_elf}} {{xsh_elf}}
+        --transform='s|.*/||' -cf {{initrd}} {{init_elf}} {{xsh_elf}} {{hello_elf}}
 
 # Stage the EFI system partition and a writable copy of the OVMF variable store.
 esp: build initrd
@@ -181,6 +196,23 @@ test-pit mem="512M": boot initrd
       124) echo "FAIL: timed out, the kernel never reported"; exit 1 ;;
       *)  echo "FAIL: qemu exited $status"; exit 1 ;;
     esac
+
+# Boot xnuil, connect to its server from this computer, and check the answer.
+test-server mem="512M": esp
+    #!/usr/bin/env bash
+    set -uo pipefail
+    {{qemu_base}} {{net_server}} -display none -m {{mem}} < /dev/null > build/server.log 2>&1 &
+    vm=$!
+    trap 'kill $vm 2>/dev/null' EXIT
+    for _ in $(seq 60); do
+        sleep 1
+        # Without this, another QEMU on the same port could answer instead.
+        kill -0 $vm 2>/dev/null || { echo "FAIL: qemu exited, see build/server.log"; exit 1; }
+        answer=$(exec 3<>/dev/tcp/127.0.0.1/{{port}} && echo hello >&3 && timeout 2 head -n1 <&3)
+        if [ "$answer" = world ]; then echo "PASS"; exit 0; fi
+    done
+    echo "FAIL: the server did not answer, see build/server.log"
+    exit 1
 
 # Create the TAP interface the network stack runs over. Linux is 10.0.0.1, and
 # the stack will be 10.0.0.2. Lasts until `tap-down` or a reboot.

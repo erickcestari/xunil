@@ -172,6 +172,33 @@ pub fn has_pat() -> bool {
     unsafe { cpuid(1) }.3 & (1 << 16) != 0
 }
 
+/// A random number from the CPU, or `None` if it has no generator. CPUID leaf 1,
+/// ECX bit 30.
+pub fn random() -> Option<u64> {
+    if unsafe { cpuid(1) }.2 & (1 << 30) == 0 {
+        return None;
+    }
+    // It can run dry for a moment. Intel's advice is to try 10 times.
+    for _ in 0..10 {
+        let value: u64;
+        let ok: u8;
+        // SAFETY: the CPU has the instruction, and it touches no memory.
+        unsafe {
+            core::arch::asm!(
+                "rdrand {value}",
+                "setc {ok}",
+                value = out(reg) value,
+                ok = out(reg_byte) ok,
+                options(nomem, nostack),
+            );
+        }
+        if ok != 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
 /// CPU brand string from CPUID leaves `0x8000_0002..=0x8000_0004`, or `None`
 /// when the CPU does not implement them.
 ///

@@ -27,11 +27,12 @@
 //! [`route`] rather than by the vector -- the same shape `time::on_tick` uses
 //! for a timer that may be either the local APIC's or the 8254.
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::acpi;
+use crate::arch::x86_64::irq;
+pub use crate::arch::x86_64::irq::Route;
 use crate::arch::x86_64::port::Port;
-use crate::arch::x86_64::{apic, ioapic, pic};
 use crate::sync::IrqSpinLock;
 
 const DATA: Port<u8> = Port::new(0x60);
@@ -67,31 +68,10 @@ const CONFIG_PORT1_CLOCK_OFF: u8 = 1 << 4;
 const CONFIG_TRANSLATE: u8 = 1 << 6;
 
 /// The vector IRQ1 arrives on, whichever controller delivers it.
-pub const KEYBOARD_VECTOR: u8 = pic::MASTER_BASE + 1;
+pub const KEYBOARD_VECTOR: u8 = irq::vector(KEYBOARD_IRQ);
 const KEYBOARD_IRQ: u8 = 1;
 
-/// How the keyboard reaches the CPU, which decides how to acknowledge it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Route {
-    /// Nothing is routed; there is no keyboard.
-    None,
-    /// A redirection entry in the I/O APIC, acknowledged to the local APIC.
-    IoApic,
-    /// IRQ1 unmasked on the 8259, acknowledged to the 8259.
-    Pic,
-}
-
-impl Route {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::IoApic => "i/o apic",
-            Self::Pic => "8259 irq1",
-        }
-    }
-}
-
-static ROUTE: AtomicU8 = AtomicU8::new(0);
+static ROUTE: irq::AtomicRoute = irq::AtomicRoute::none();
 /// Scancodes the handler has seen, and ones it had nowhere to put.
 pub static SCANCODES: AtomicU64 = AtomicU64::new(0);
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -161,11 +141,7 @@ pub fn pending() -> usize {
 }
 
 pub fn route() -> Route {
-    match ROUTE.load(Ordering::Relaxed) {
-        1 => Route::IoApic,
-        2 => Route::Pic,
-        _ => Route::None,
-    }
+    ROUTE.load()
 }
 
 /// Called from the IRQ1 arm of `trap::dispatch`.
@@ -191,17 +167,7 @@ pub unsafe fn on_interrupt() {
     // deliverable while this one has not been accounted for.
     crate::sched::wake_all();
 
-    unsafe { acknowledge() };
-}
-
-/// # Safety
-/// From the handler only.
-unsafe fn acknowledge() {
-    match route() {
-        Route::IoApic => unsafe { apic::end_of_interrupt() },
-        Route::Pic => unsafe { pic::end_of_interrupt(KEYBOARD_IRQ) },
-        Route::None => {}
-    }
+    unsafe { irq::acknowledge(KEYBOARD_IRQ, route()) };
 }
 
 // Variants carry context that is read through `Debug` on the failure path.
@@ -278,37 +244,9 @@ pub unsafe fn init() -> Result<(), Error> {
         command(CMD_ENABLE_PORT1)?;
         drain();
 
-        route_irq()?;
+        ROUTE.store(irq::open(KEYBOARD_IRQ).map_err(|_| Error::NoRoute)?);
     }
     Ok(())
-}
-
-/// Pick a controller for IRQ1 and open it.
-///
-/// # Safety
-/// `KEYBOARD_VECTOR` must already be a vector `trap::dispatch` handles.
-unsafe fn route_irq() -> Result<(), Error> {
-    if ioapic::is_present() {
-        let route = ioapic::route_for_irq(KEYBOARD_IRQ, KEYBOARD_VECTOR);
-        if unsafe { ioapic::program(route, apic::id() as u8) }.is_ok() {
-            ROUTE.store(1, Ordering::Relaxed);
-            return Ok(());
-        }
-    }
-
-    // No I/O APIC means no MADT, which means the local APIC was never enabled
-    // and the 8259 still reaches the CPU directly. That is the `acpi=off` path,
-    // and it is a different route rather than a worse one.
-    if !apic::is_enabled() {
-        unsafe { pic::unmask(KEYBOARD_IRQ) };
-        ROUTE.store(2, Ordering::Relaxed);
-        return Ok(());
-    }
-
-    // The local APIC is on and there is no I/O APIC to program. `apic::init`
-    // masked LINT0, so the 8259 has no wire to the CPU any more and unmasking
-    // it would produce a keyboard that silently never interrupts.
-    Err(Error::NoRoute)
 }
 
 /// Push a byte into the controller's output buffer as though the keyboard sent

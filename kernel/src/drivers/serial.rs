@@ -103,9 +103,10 @@ impl Write for SerialPort {
 // characters stuck until somebody types a sixteenth, which looks like dropped
 // input rather than like a bug in a handler.
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::x86_64::{apic, ioapic, pic};
+use crate::arch::x86_64::irq;
+pub use crate::arch::x86_64::irq::Route;
 use crate::sync::IrqSpinLock;
 
 use super::ps2::Ring;
@@ -125,28 +126,10 @@ const LSR_DATA_READY: u8 = 1 << 0;
 const IER_RECEIVE: u8 = 1 << 0;
 
 /// Where IRQ4 arrives, whichever controller delivers it.
-pub const SERIAL_VECTOR: u8 = pic::MASTER_BASE + 4;
+pub const SERIAL_VECTOR: u8 = irq::vector(SERIAL_IRQ);
 const SERIAL_IRQ: u8 = 4;
 
-/// How COM1 reaches the CPU, which decides how to acknowledge it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Route {
-    None,
-    IoApic,
-    Pic,
-}
-
-impl Route {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::IoApic => "i/o apic",
-            Self::Pic => "8259 irq4",
-        }
-    }
-}
-
-static ROUTE: AtomicU8 = AtomicU8::new(0);
+static ROUTE: irq::AtomicRoute = irq::AtomicRoute::none();
 pub static BYTES: AtomicU64 = AtomicU64::new(0);
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -166,11 +149,7 @@ pub fn pending() -> usize {
 }
 
 pub fn route() -> Route {
-    match ROUTE.load(Ordering::Relaxed) {
-        1 => Route::IoApic,
-        2 => Route::Pic,
-        _ => Route::None,
-    }
+    ROUTE.load()
 }
 
 /// Called from the IRQ4 arm of `trap::dispatch`.
@@ -189,17 +168,7 @@ pub unsafe fn on_interrupt() {
     }
 
     crate::sched::wake_all();
-    unsafe { acknowledge() };
-}
-
-/// # Safety
-/// From the handler only.
-unsafe fn acknowledge() {
-    match route() {
-        Route::IoApic => unsafe { apic::end_of_interrupt() },
-        Route::Pic => unsafe { pic::end_of_interrupt(SERIAL_IRQ) },
-        Route::None => {}
-    }
+    unsafe { irq::acknowledge(SERIAL_IRQ, route()) };
 }
 
 // Variants carry context that is read through `Debug` on the failure path.
@@ -229,7 +198,7 @@ pub unsafe fn init_receive(present: bool) -> Result<(), Error> {
             let _ = DATA.read();
         }
 
-        route_irq()?;
+        ROUTE.store(irq::open(SERIAL_IRQ).map_err(|_| Error::NoRoute)?);
 
         // Last. The line is now routed and dispatched, so a byte arriving
         // between this write and the next instruction lands somewhere that
@@ -237,26 +206,6 @@ pub unsafe fn init_receive(present: bool) -> Result<(), Error> {
         INTERRUPT_ENABLE.write(IER_RECEIVE);
     }
     Ok(())
-}
-
-/// # Safety
-/// `SERIAL_VECTOR` must already be a vector `trap::dispatch` handles.
-unsafe fn route_irq() -> Result<(), Error> {
-    if ioapic::is_present() {
-        let route = ioapic::route_for_irq(SERIAL_IRQ, SERIAL_VECTOR);
-        if unsafe { ioapic::program(route, apic::id() as u8) }.is_ok() {
-            ROUTE.store(1, Ordering::Relaxed);
-            return Ok(());
-        }
-    }
-
-    if !apic::is_enabled() {
-        unsafe { pic::unmask(SERIAL_IRQ) };
-        ROUTE.store(2, Ordering::Relaxed);
-        return Ok(());
-    }
-
-    Err(Error::NoRoute)
 }
 
 /// Put a byte into the receiver as though the wire had carried it.
