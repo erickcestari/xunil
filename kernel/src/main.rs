@@ -52,6 +52,16 @@ use arch::x86_64::cpu;
 use console::framebuffer::Color;
 use machine::Machine;
 
+/// Only characters the console's font has.
+#[cfg(not(feature = "selftest"))]
+const LOGO: &str = r"
+                          _   _
+  __  __  _ __    _   _  (_) | |
+  \ \/ / | '_ \  | | | | | | | |
+   >  <  | | | | | |_| | | | | |
+  /_/\_\ |_| |_|  \__,_| |_| |_|
+";
+
 /// Entry point. The bootloader `jmp`s here with a [`BootInfo`] in `rdi`, on a
 /// stack whose next page down is deliberately unmapped.
 ///
@@ -276,8 +286,9 @@ fn run(machine: Machine) -> ! {
 
     #[cfg(not(feature = "selftest"))]
     {
-        println!();
         console::set_color(Color::YELLOW);
+        // At the end, or the report would push it off the screen.
+        println!("{LOGO}");
         let typeable = drivers::ps2::route() != drivers::ps2::Route::None
             || drivers::serial::route() != drivers::serial::Route::None;
         match typeable {
