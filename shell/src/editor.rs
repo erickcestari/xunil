@@ -124,13 +124,11 @@ impl Editor {
             Key::Up => self.recall_by(1, host),
             Key::Down => self.recall_by(-1, host),
 
-            Key::Char(character) => {
-                // ASCII only: the font has 95 glyphs and the decoder produces
-                // nothing outside them, so anything else is a key this shell
-                // has no way to show.
-                if character.is_ascii() && !character.is_ascii_control() {
-                    self.insert(character as u8, host);
-                }
+            // ASCII only: the font has 95 glyphs and the decoder produces
+            // nothing outside them, so anything else is a key this shell
+            // has no way to show.
+            Key::Char(character) if character.is_ascii() && !character.is_ascii_control() => {
+                self.insert(character as u8, host);
             }
 
             // Tab, Escape, the function keys and the paging keys have no
