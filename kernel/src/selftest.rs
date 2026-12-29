@@ -2027,7 +2027,6 @@ fn test_the_framebuffer_is_write_combining(machine: &Machine) -> bool {
 /// low and the bootloader's memory is at 470 MiB, so sampling never reaches it.
 fn test_the_bootloader_memory_came_back(machine: &Machine) -> bool {
     let regions = &machine.regions;
-    let covered = memory::stats().total;
     let mut checked = 0usize;
 
     for region in regions
@@ -2035,9 +2034,7 @@ fn test_the_bootloader_memory_came_back(machine: &Machine) -> bool {
         .filter(|region| matches!(region.kind, MemoryKind::Bootloader | MemoryKind::PageTables))
     {
         let first = Frame::containing(PhysAddr::new(region.start).align_up(Frame::SIZE)).index();
-        let last = Frame::containing(PhysAddr::new(region.end))
-            .index()
-            .min(covered);
+        let last = Frame::containing(PhysAddr::new(region.end)).index();
         for index in first..last {
             let frame = Frame::from_index(index);
             // Below 1 MiB is never allocatable no matter what the map says.
@@ -3175,7 +3172,6 @@ fn test_the_back_buffer_matches_the_screen() -> bool {
 /// bit and nothing else, so the struct sits there intact until something else
 /// allocates it. Asking the bitmap is the only question with a real answer.
 fn test_the_handoff_came_back(machine: &Machine) -> bool {
-    let covered = memory::stats().total;
     let mut checked = 0usize;
 
     for region in machine
@@ -3184,9 +3180,7 @@ fn test_the_handoff_came_back(machine: &Machine) -> bool {
         .filter(|region| region.kind == MemoryKind::BootInfo)
     {
         let first = Frame::containing(PhysAddr::new(region.start).align_up(Frame::SIZE)).index();
-        let last = Frame::containing(PhysAddr::new(region.end))
-            .index()
-            .min(covered);
+        let last = Frame::containing(PhysAddr::new(region.end)).index();
         for index in first..last {
             let frame = Frame::from_index(index);
             if !memory::is_free(frame) {

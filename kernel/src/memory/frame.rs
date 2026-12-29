@@ -26,6 +26,25 @@ fn is_usable(region: &&MemoryRegion) -> bool {
     region.kind == MemoryKind::Usable
 }
 
+/// Whether the memory is free now, or comes back later through
+/// [`BitmapAllocator::reclaim`].
+fn becomes_free(region: &&MemoryRegion) -> bool {
+    match region.kind {
+        MemoryKind::Usable
+        | MemoryKind::Bootloader
+        | MemoryKind::PageTables
+        | MemoryKind::BootInfo => true,
+        MemoryKind::KernelAndStack
+        | MemoryKind::Framebuffer
+        | MemoryKind::AcpiReclaimable
+        | MemoryKind::AcpiNvs
+        | MemoryKind::UefiRuntime
+        | MemoryKind::Reserved
+        | MemoryKind::BadMemory
+        | MemoryKind::Initrd => false,
+    }
+}
+
 pub struct BitmapAllocator {
     bitmap: &'static mut [u64],
     /// Frames the bitmap describes, counting from physical zero.
@@ -62,10 +81,11 @@ impl BitmapAllocator {
     /// `regions` must be the live map from the bootloader, and the direct map
     /// must cover every usable region it describes.
     pub unsafe fn new(regions: &[MemoryRegion]) -> Option<Self> {
-        // Cover physical memory only as far as the highest usable byte. Sizing
-        // to the whole mapped address space would spend 128 KiB describing MMIO
-        // that will never be a frame.
-        let highest = regions.iter().filter(is_usable).map(|r| r.end).max()?;
+        // Cover physical memory as far as the highest byte that is ever free,
+        // because `reclaim` cannot give back a frame the bitmap has no bit for.
+        // Sizing to the whole mapped address space would spend 128 KiB
+        // describing MMIO that will never be a frame.
+        let highest = regions.iter().filter(becomes_free).map(|r| r.end).max()?;
         let frames = (highest / Frame::SIZE) as usize;
         let bytes = (frames.div_ceil(8) as u64).next_multiple_of(Frame::SIZE);
 
@@ -133,10 +153,8 @@ impl BitmapAllocator {
     /// Give the allocator memory that was in use during boot and is not any
     /// more. Returns the frames actually recovered.
     ///
-    /// That number is worth printing rather than discarding: the bitmap only
-    /// covers up to the highest *usable* byte, so a region running past it is
-    /// silently clamped, and the shortfall between what the map claims and what
-    /// came back is the only place that shows.
+    /// `kind` must be one that [`becomes_free`] knows about, or its frames may
+    /// be past the end of the bitmap and never come back.
     pub fn reclaim(&mut self, regions: &[MemoryRegion], kind: MemoryKind) -> usize {
         let before = self.free;
         self.release_all(regions, kind);
