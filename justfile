@@ -69,10 +69,7 @@ qemu_pit := "qemu-system-x86_64 -machine q35,acpi=off" + qemu_flags + net_plain 
 # inside xnuil.
 port := "7777"
 net_server := " -netdev user,id=net0,hostfwd=tcp:127.0.0.1:" + port + "-:7777"
-
-# Interactive runs keep -no-shutdown so a triple fault leaves the machine
-# stopped for inspection instead of vanishing into a reset.
-qemu := qemu_base + net_server + " -no-shutdown"
+qemu := qemu_base + net_server
 
 # The test run must NOT: -no-shutdown makes QEMU pause on a guest shutdown
 # request rather than exit, and that swallows the debug-exit device -- the
@@ -133,9 +130,11 @@ run-headless mem="512M": esp
 
 # Boot halted with a gdb stub on :1234, logging interrupts and resets.
 # Always software-emulated: KVM cannot produce these traces.
+# With -no-shutdown a triple fault leaves the machine stopped for inspection. So
+# does the `shutdown` command, which closes QEMU everywhere else.
 debug mem="512M": esp
     mkdir -p build
-    {{qemu}} -m {{mem}} -s -S -d int,guest_errors,cpu_reset -D build/qemu.log
+    {{qemu}} -m {{mem}} -no-shutdown -s -S -d int,guest_errors,cpu_reset -D build/qemu.log
 
 # The kernel reports through QEMU's debug-exit device, which can only produce
 # odd exit statuses: (code << 1) | 1, so 0x10 becomes 33.

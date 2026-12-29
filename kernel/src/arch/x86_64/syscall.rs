@@ -75,6 +75,9 @@ pub const SYS_CLOSE: u64 = 16;
 /// ready ones, with the write set in bits 16 to 31.
 pub const SYS_SELECT: u64 = 17;
 
+/// Turn the machine off. Any program may. Returns only if that failed.
+pub const SYS_SHUTDOWN: u64 = 18;
+
 /// Longest program name a `SYS_SPAWN` will look at.
 ///
 /// The initramfs holds member names of at most a hundred bytes, and nothing in
@@ -342,6 +345,10 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
         SYS_SEND => send(frame.rdi as usize, frame.rsi, frame.rdx),
         SYS_CLOSE => socket_result(socket::close(frame.rdi as usize).map(|()| 0)),
         SYS_SELECT => select(frame.rdi, frame.rsi),
+        SYS_SHUTDOWN => {
+            crate::power::off();
+            ENOSYS
+        }
         _ => ENOSYS,
     };
 }

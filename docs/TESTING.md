@@ -42,9 +42,9 @@ just gdb              # attach to the above with kernel symbols
 just sym <addr>...    # resolve backtrace addresses to file and line
 ```
 
-`just run` leaves the guest running after the kernel halts — `-no-shutdown` is
-deliberate, so a triple fault does not vanish in a reset loop. Quit with
-`Ctrl-A X` in the terminal, or close the QEMU window.
+Quit with the `shutdown` command, with `Ctrl-A X` in the terminal, or by closing
+the QEMU window. A triple fault closes QEMU too, except under `just debug`, where
+`-no-shutdown` leaves the machine stopped for inspection.
 
 ## TCG versus KVM
 
@@ -263,8 +263,8 @@ Four things about this are easy to get wrong and worth knowing:
 - **`-no-shutdown` swallows the debug-exit device.** It makes QEMU pause on a
   guest shutdown request instead of exiting, so the tests all pass and the run
   then hangs until the timeout kills it. `just test` therefore uses
-  `qemu_test`, which is the shared command *without* that flag; interactive runs
-  keep it so a triple fault stays on screen.
+  `qemu_test`, which is the shared command *without* that flag. Only `just debug`
+  has it, so that a triple fault stays on screen.
 - **The exit status is always odd**, because of the `| 1`. Status 0 is not
   reachable from the guest, which is why the recipe translates rather than
   passing it through.

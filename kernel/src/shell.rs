@@ -123,6 +123,10 @@ impl Host for Kernel {
         run_program_by_name(name)
     }
 
+    fn shutdown(&mut self) -> &'static str {
+        crate::power::off()
+    }
+
     fn where_am_i(&self) -> &'static str {
         "ring 0"
     }

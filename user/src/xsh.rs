@@ -112,6 +112,11 @@ impl Host for Syscalls {
         Ok(Exit::decode(sys::wait(id as u64) as u64))
     }
 
+    fn shutdown(&mut self) -> &'static str {
+        let _ = sys::shutdown();
+        "the kernel could not"
+    }
+
     fn where_am_i(&self) -> &'static str {
         "ring 3"
     }

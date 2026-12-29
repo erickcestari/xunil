@@ -27,6 +27,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("peek", "read eight bytes at an address"),
     ("run", "run a program from the initramfs"),
     ("ring3", "hand the console to the ring-3 shell"),
+    ("shutdown", "turn the machine off"),
 ];
 
 /// Run one line.
@@ -58,6 +59,10 @@ pub fn run<H: Host>(line: &str, host: &mut H) -> Outcome {
                 let _ = writeln!(host, "ring3: {why}");
             }
         },
+        "shutdown" => {
+            let why = host.shutdown();
+            let _ = writeln!(host, "shutdown: {why}");
+        }
         other => {
             let _ = writeln!(host, "{other}: not a command. Try `help`.");
         }

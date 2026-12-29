@@ -154,6 +154,11 @@ pub trait Host: Write {
         Err("cannot start programs from here")
     }
 
+    /// Turn the machine off. Returns only if that failed, with the reason.
+    fn shutdown(&mut self) -> &'static str {
+        "cannot turn the machine off from here"
+    }
+
     /// Where this shell is running, for the prompt and for `help`.
     fn where_am_i(&self) -> &'static str;
 }

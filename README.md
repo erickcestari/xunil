@@ -45,8 +45,8 @@ just gdb          # attach to it, from another terminal
 While it runs, `ncat localhost 7777` from another terminal connects to
 `hello-server`, a user mode program. Type `hello` and it answers `world`.
 
-Type `help` at the prompt to see the commands. To quit QEMU, press `Ctrl-A` and
-then `X` in the terminal.
+Type `help` at the prompt to see the commands. To quit, type
+`shutdown`, or press `Ctrl-A` and then `X` in the terminal.
 
 ## What happens at boot
 

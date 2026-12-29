@@ -86,6 +86,18 @@ pub struct Madt {
     pub overrides: Vec<SourceOverride>,
 }
 
+/// What to write, and where, to turn the machine off.
+#[derive(Clone, Copy, Debug)]
+pub struct PowerOff {
+    /// The port of the PM1a control register, and its value for "off".
+    pub control: u16,
+    pub sleep_type: u8,
+    /// The same for PM1b, which few machines have.
+    pub second: Option<(u16, u8)>,
+    /// The port and value that put the chipset in ACPI mode.
+    pub enable: Option<(u16, u8)>,
+}
+
 pub struct Tables {
     /// Every table signature reachable from the root, for the boot report.
     pub signatures: Vec<Signature>,
@@ -102,6 +114,7 @@ pub struct Tables {
     /// end. "The firmware says there is none" is a reason not to touch `0x64`;
     /// "nobody said" is not.
     pub eight_042: Option<bool>,
+    pub power_off: Option<PowerOff>,
 }
 
 // Variants carry context that is read through `Debug` on the failure path, the
@@ -175,6 +188,11 @@ pub fn eight_042_present() -> Option<bool> {
     with(|tables| tables.eight_042).flatten()
 }
 
+/// How to turn the machine off, if the firmware says.
+pub fn power_off() -> Option<PowerOff> {
+    with(|tables| tables.power_off).flatten()
+}
+
 /// The first I/O APIC the firmware described.
 ///
 /// One is all this kernel programs. A machine with several splits the GSI space
@@ -245,6 +263,7 @@ pub unsafe fn parse(machine: &Machine) -> Result<Tables, Error> {
     let mut signatures = Vec::new();
     let mut madt = None;
     let mut eight_042 = None;
+    let mut power_off = None;
     for index in 0..entries {
         let offset = HEADER_LEN + index * entry_width;
         let phys = if entry_width == 8 {
@@ -264,6 +283,7 @@ pub unsafe fn parse(machine: &Machine) -> Result<Tables, Error> {
         }
         if signature == FADT {
             eight_042 = parse_boot_architecture(sdt);
+            power_off = unsafe { parse_power_off(sdt) };
         }
     }
 
@@ -272,6 +292,7 @@ pub unsafe fn parse(machine: &Machine) -> Result<Tables, Error> {
         revision,
         madt,
         eight_042,
+        power_off,
     })
 }
 
@@ -316,6 +337,70 @@ fn parse_boot_architecture(sdt: &[u8]) -> Option<bool> {
         return None;
     }
     Some(u16_at(sdt, IAPC_BOOT_ARCH) & HAS_8042 != 0)
+}
+
+/// # Safety
+/// As [`table`], for the DSDT this FADT points at.
+unsafe fn parse_power_off(fadt: &[u8]) -> Option<PowerOff> {
+    const DSDT: usize = 40;
+    const SMI_COMMAND: usize = 48;
+    const ACPI_ENABLE: usize = 52;
+    const PM1A_CONTROL: usize = 64;
+    const PM1B_CONTROL: usize = 68;
+
+    if fadt.len() < PM1B_CONTROL + 4 {
+        return None;
+    }
+    // Zero means that the machine does not have it.
+    let port = |offset| {
+        u16::try_from(u32_at(fadt, offset))
+            .ok()
+            .filter(|&port| port != 0)
+    };
+    let dsdt = unsafe { table(u32_at(fadt, DSDT).into()) }.ok()?;
+    let (sleep_type, second_type) = find_sleep_type(&dsdt[HEADER_LEN..])?;
+    Some(PowerOff {
+        control: port(PM1A_CONTROL)?,
+        sleep_type,
+        second: port(PM1B_CONTROL).map(|port| (port, second_type)),
+        enable: port(SMI_COMMAND).map(|port| (port, fadt[ACPI_ENABLE])),
+    })
+}
+
+/// The values for PM1a and PM1b in `_S5_`, the state in which the machine is
+/// off.
+///
+/// The DSDT is bytecode and this does not run it. It looks for the bytes that
+/// define `_S5_`, which compilers always write the same way: a name, then a
+/// package of small numbers.
+pub fn find_sleep_type(aml: &[u8]) -> Option<(u8, u8)> {
+    const NAME: &[u8] = b"\x08_S5_\x12";
+    const NAME_FROM_ROOT: &[u8] = b"\x08\\_S5_\x12";
+
+    let package = [NAME, NAME_FROM_ROOT].into_iter().find_map(|name| {
+        let start = aml.windows(name.len()).position(|bytes| bytes == name)?;
+        aml.get(start + name.len()..)
+    })?;
+    // The top two bits say how many more bytes the length has. After it comes
+    // the number of elements.
+    let extra = usize::from(package.first()? >> 6);
+    let elements = package.get(1 + extra + 1..)?;
+    let (first, rest) = small_number(elements)?;
+    let (second, _) = small_number(rest)?;
+    Some((first, second))
+}
+
+/// Reads one number in bytecode, and returns what follows it. A sleep type has
+/// three bits, so anything larger is not one.
+fn small_number(aml: &[u8]) -> Option<(u8, &[u8])> {
+    const BYTE: u8 = 0x0a;
+    let (value, rest) = match aml {
+        [BYTE, value, rest @ ..] => (*value, rest),
+        // 0 and 1 have opcodes of their own.
+        [value @ (0 | 1), rest @ ..] => (*value, rest),
+        _ => return None,
+    };
+    (value < 8).then_some((value, rest))
 }
 
 fn parse_madt(sdt: &[u8]) -> Madt {

@@ -27,6 +27,7 @@ pub const SYS_RECEIVE: u64 = 14;
 pub const SYS_SEND: u64 = 15;
 pub const SYS_CLOSE: u64 = 16;
 pub const SYS_SELECT: u64 = 17;
+pub const SYS_SHUTDOWN: u64 = 18;
 
 /// Socket numbers are below this.
 pub const MAX_SOCKETS: usize = 16;
@@ -173,6 +174,11 @@ pub fn select(read: u16, write: u16) -> Option<Ready> {
         read: result as u16,
         write: (result >> 16) as u16,
     })
+}
+
+/// Turn the machine off. Returns only if that failed.
+pub fn shutdown() -> i64 {
+    unsafe { syscall3(SYS_SHUTDOWN, 0, 0, 0) }
 }
 
 /// Blank the console. Not an escape sequence: see `SYS_CLEAR` in the kernel.

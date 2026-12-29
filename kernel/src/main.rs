@@ -31,6 +31,7 @@ mod layout;
 mod machine;
 mod memory;
 mod network;
+mod power;
 mod process;
 mod report;
 mod sched;

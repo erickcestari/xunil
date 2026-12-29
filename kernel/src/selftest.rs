@@ -1498,6 +1498,38 @@ fn test_help_matches_the_dispatcher() -> bool {
     ok
 }
 
+/// Not only on this machine's own table: QEMU's values are 0, which a parser
+/// that finds nothing useful could also give.
+fn test_the_sleep_type() -> bool {
+    let mut ok = true;
+    for (aml, wanted) in [
+        (
+            &b"\x08_S5_\x12\x08\x04\x0a\x05\x0a\x07\x00\x00"[..],
+            Some((5, 7)),
+        ),
+        (b"..\x08\\_S5_\x12\x06\x04\x01\x00\x00\x00", Some((1, 0))),
+        // A length of two bytes.
+        (b"\x08_S5_\x12\x47\x00\x02\x0a\x05\x00", Some((5, 0))),
+        (b"\x08_S5_\x12\x08\x04\x0a", None),
+        (b"\x08_S5_\x12\x08\x04\x0a\xff\x00", None),
+        (b"\x08_S4_\x12\x06\x04\x01\x00\x00\x00", None),
+    ] {
+        let found = acpi::find_sleep_type(aml);
+        if found != wanted {
+            println!("       {aml:02x?} gave {found:?}, wanted {wanted:?}");
+            ok = false;
+        }
+    }
+    // Without a FADT, as under `just test-pit`, there is nothing to find.
+    let has_fadt = acpi::with(|tables| tables.signatures.contains(&acpi::FADT)).unwrap_or(false);
+    let is_known = acpi::power_off().is_some();
+    if is_known != has_fadt {
+        println!("       has a FADT: {has_fadt}, knows how to turn off: {is_known}");
+        ok = false;
+    }
+    ok
+}
+
 /// The builtins print what they were given.
 fn test_the_builtins() -> bool {
     let mut ok = true;
@@ -1510,6 +1542,7 @@ fn test_the_builtins() -> bool {
         ("peek 0xdead000000000000", "not a canonical address"),
         ("peek zzz", "not a number"),
         ("ring3", "already in ring 3"),
+        ("shutdown", "shutdown: cannot turn"),
     ] {
         let mut host = Capture::new();
         xnuil_shell::run(line, &mut host);
@@ -3584,6 +3617,7 @@ pub fn run(machine: &Machine, init: Option<Placement>) -> ! {
         test_help_matches_the_dispatcher(),
     );
     record("shell: the builtins", test_the_builtins());
+    record("acpi: how to turn the machine off", test_the_sleep_type());
 
     record(
         "serial: a looped-back byte becomes a key",
