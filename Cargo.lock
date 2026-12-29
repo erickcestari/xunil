@@ -35,5 +35,9 @@ dependencies = [
 ]
 
 [[package]]
+name = "xnuil-net"
+version = "0.1.0"
+
+[[package]]
 name = "xnuil-shell"
 version = "0.1.0"

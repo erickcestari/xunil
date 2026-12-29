@@ -10,6 +10,7 @@ ovmf_code  := "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 ovmf_vars  := "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 
 kernel_target := "x86_64-unknown-none"
+host_target   := "x86_64-unknown-linux-gnu"
 boot_target   := "x86_64-unknown-uefi"
 kernel_elf    := "target/" + kernel_target + "/release/xnuil"
 boot_efi      := "target/" + boot_target + "/release/xnuil-boot.efi"
@@ -181,6 +182,25 @@ test-pit mem="512M": boot initrd
       *)  echo "FAIL: qemu exited $status"; exit 1 ;;
     esac
 
+# Create the TAP interface the network stack runs over. Linux is 10.0.0.1, and
+# the stack will be 10.0.0.2. Lasts until `tap-down` or a reboot.
+tap-up:
+    sudo ip tuntap add dev tap0 mode tap user "$(id -un)"
+    sudo ip addr add 10.0.0.1/24 dev tap0
+    sudo ip link set tap0 up
+
+tap-down:
+    sudo ip tuntap del dev tap0 mode tap
+
+# Run the `net/` example server on Linux. Needs `tap-up` first. `just tap 20`
+# loses 20% of the frames in each direction.
+tap loss="0":
+    cargo run -p xnuil-net --example hello_server --target {{host_target}} -- {{loss}}
+
+# Test the network stack on Linux, without a TAP interface.
+test-net:
+    cargo test -p xnuil-net --target {{host_target}}
+
 # Resolve a kernel address from a backtrace to a file and line.
 sym +addresses:
     addr2line -Cfpe {{kernel_elf}} {{addresses}}
@@ -214,6 +234,8 @@ lint:
     cargo clippy --release -p xnuil --features selftest -- -D warnings
     cargo clippy --release -p xnuil-elf -- -D warnings
     cargo clippy --release -p xnuil-shell -- -D warnings
+    cargo clippy --release -p xnuil-net -- -D warnings
+    cargo clippy --release -p xnuil-net --example hello_server --target {{host_target}} -- -D warnings
     RUSTFLAGS="{{user_rustflags}}" cargo clippy --release -p xnuil-init --target {{kernel_target}} -- -D warnings
     cargo clippy --release -p xnuil-boot --target {{boot_target}} -- -D warnings
 
